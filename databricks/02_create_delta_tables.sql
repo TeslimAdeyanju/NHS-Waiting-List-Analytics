@@ -1,84 +1,75 @@
 -- ============================================================
--- NHS Waiting List Analytics — Databricks Delta Tables
--- Database:  nhs_waiting_list
--- Source:    CSVs uploaded to /FileStore/tables/
---            (see 01_upload_processed_csvs.md)
--- Run in:    Databricks SQL Editor
--- Author:    Teslim Uthman Adeyanju
--- Date:      April 2026
+-- NHS Waiting List Analytics - Databricks Delta Tables
+-- Catalog and schema: nhs_analysis.nhs_waiting_list
+-- Source: the files in data/databricks_data, uploaded to a volume
+--         (see 01_upload_processed_csvs.md)
+-- Creates the dimensions, the published control totals and the flat fact tables.
 -- ============================================================
 
-CREATE DATABASE IF NOT EXISTS nhs_waiting_list;
+CREATE CATALOG IF NOT EXISTS nhs_analysis;
+USE CATALOG nhs_analysis;
+CREATE SCHEMA IF NOT EXISTS nhs_waiting_list;
+USE SCHEMA nhs_waiting_list;
 
 -- ============================================================
--- TABLE 1: fact_rtt_incomplete
--- Monthly snapshot of patients still on the waiting list.
--- Source: data/processed/incomplete/combined.csv
--- Columns: region_code, provider_org_code, provider_org_name,
---          treatment_function_code, treatment_function_name,
---          band_0_5_wks … band_52_plus (12 aggregated bands),
---          total_waiting, median_wait_weeks,
---          percentile_92_wait_weeks, period_date, source_file
+-- Dimensions and control totals
 -- ============================================================
 
-CREATE OR REPLACE TABLE nhs_waiting_list.fact_rtt_incomplete
-USING DELTA
-AS
-SELECT *
-FROM csv.`/FileStore/tables/fact_rtt_incomplete.csv`
-WITH (header = 'true', inferSchema = 'true');
+CREATE OR REPLACE TABLE dim_date USING DELTA AS
+SELECT * EXCEPT (_rescued_data)
+FROM read_files('/Volumes/nhs_analysis/nhs_waiting_list/raw_csv/dim_date.csv', format => 'csv', header => true);
 
+CREATE OR REPLACE TABLE dim_region USING DELTA AS
+SELECT * EXCEPT (_rescued_data)
+FROM read_files('/Volumes/nhs_analysis/nhs_waiting_list/raw_csv/dim_region.csv', format => 'csv', header => true);
+
+CREATE OR REPLACE TABLE dim_trust USING DELTA AS
+SELECT * EXCEPT (_rescued_data)
+FROM read_files('/Volumes/nhs_analysis/nhs_waiting_list/raw_csv/dim_trust.csv', format => 'csv', header => true);
+
+CREATE OR REPLACE TABLE dim_treatment_function USING DELTA AS
+SELECT * EXCEPT (_rescued_data)
+FROM read_files('/Volumes/nhs_analysis/nhs_waiting_list/raw_csv/dim_treatment_function.csv', format => 'csv', header => true);
+
+CREATE OR REPLACE TABLE dim_wait_band USING DELTA AS
+SELECT * EXCEPT (_rescued_data)
+FROM read_files('/Volumes/nhs_analysis/nhs_waiting_list/raw_csv/dim_wait_band.csv', format => 'csv', header => true);
+
+CREATE OR REPLACE TABLE ref_published_totals USING DELTA AS
+SELECT * EXCEPT (_rescued_data)
+FROM read_files('/Volumes/nhs_analysis/nhs_waiting_list/raw_csv/ref_published_totals.csv', format => 'csv', header => true);
 
 -- ============================================================
--- TABLE 2: fact_rtt_completed
--- Monthly treated pathways — admitted and non-admitted combined.
--- Sources: data/processed/completed_admitted/combined.csv
---          data/processed/completed_non_admitted/combined.csv
--- Both CSVs share the same schema; pathway_type column
--- distinguishes 'Admitted' from 'Non-Admitted' rows.
+-- Flat facts, one row per month, provider and specialty
+-- The published C_999 total rows were removed in Python, so these can be added up.
 -- ============================================================
 
-CREATE OR REPLACE TABLE nhs_waiting_list.fact_rtt_completed
-USING DELTA
-AS
-SELECT * FROM csv.`/FileStore/tables/fact_rtt_completed_admitted.csv`
-    WITH (header = 'true', inferSchema = 'true')
+CREATE OR REPLACE TABLE fact_rtt_incomplete USING DELTA AS
+SELECT * EXCEPT (_rescued_data)
+FROM read_files('/Volumes/nhs_analysis/nhs_waiting_list/raw_csv/fact_rtt_incomplete.csv', format => 'csv', header => true);
+
+-- pathway_type tells admitted and non-admitted rows apart.
+CREATE OR REPLACE TABLE fact_rtt_completed USING DELTA AS
+SELECT * EXCEPT (_rescued_data)
+FROM read_files('/Volumes/nhs_analysis/nhs_waiting_list/raw_csv/fact_rtt_completed_admitted.csv', format => 'csv', header => true)
 UNION ALL
-SELECT * FROM csv.`/FileStore/tables/fact_rtt_completed_non_admitted.csv`
-    WITH (header = 'true', inferSchema = 'true');
+SELECT * EXCEPT (_rescued_data)
+FROM read_files('/Volumes/nhs_analysis/nhs_waiting_list/raw_csv/fact_rtt_completed_non_admitted.csv', format => 'csv', header => true);
 
-
--- ============================================================
--- TABLE 3: fact_rtt_new_periods
--- Monthly new RTT clock starts — proxy for referral demand.
--- Source: data/processed/new_periods/combined.csv
--- ============================================================
-
-CREATE OR REPLACE TABLE nhs_waiting_list.fact_rtt_new_periods
-USING DELTA
-AS
-SELECT *
-FROM csv.`/FileStore/tables/fact_rtt_new_periods.csv`
-WITH (header = 'true', inferSchema = 'true');
-
+CREATE OR REPLACE TABLE fact_rtt_new_periods USING DELTA AS
+SELECT * EXCEPT (_rescued_data)
+FROM read_files('/Volumes/nhs_analysis/nhs_waiting_list/raw_csv/fact_rtt_new_periods.csv', format => 'csv', header => true);
 
 -- ============================================================
--- Verify
+-- Coverage check: months loaded for each table
 -- ============================================================
 
-USE nhs_waiting_list;
-SHOW TABLES;
-
--- Quick row counts
-SELECT 'fact_rtt_incomplete'  AS table_name, COUNT(*) AS row_count FROM nhs_waiting_list.fact_rtt_incomplete
+SELECT 'fact_rtt_incomplete' AS table_name, MIN(period_date) AS first_month,
+       MAX(period_date) AS last_month, COUNT(DISTINCT period_date) AS months
+FROM fact_rtt_incomplete
 UNION ALL
-SELECT 'fact_rtt_completed',                 COUNT(*) FROM nhs_waiting_list.fact_rtt_completed
+SELECT 'fact_rtt_completed ' || pathway_type, MIN(period_date), MAX(period_date), COUNT(DISTINCT period_date)
+FROM fact_rtt_completed GROUP BY pathway_type
 UNION ALL
-SELECT 'fact_rtt_new_periods',               COUNT(*) FROM nhs_waiting_list.fact_rtt_new_periods;
-
--- Period coverage check
-SELECT
-    MIN(period_date) AS earliest_period,
-    MAX(period_date) AS latest_period,
-    COUNT(DISTINCT period_date) AS months_loaded
-FROM nhs_waiting_list.fact_rtt_incomplete;
+SELECT 'fact_rtt_new_periods', MIN(period_date), MAX(period_date), COUNT(DISTINCT period_date)
+FROM fact_rtt_new_periods;

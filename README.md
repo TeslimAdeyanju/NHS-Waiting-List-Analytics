@@ -1,69 +1,93 @@
 # NHS Waiting List Analytics
 
-This project grew from a need to understand why NHS waiting lists change and whether falling numbers always represent better access to treatment. I analysed NHS England's Referral to Treatment statistics using Python, SQL, MySQL and Databricks to examine waiting-list trends alongside new treatment pathways and completed treatments.
+A falling waiting list looks like good news, but it can fall for two very different reasons: more people are treated, or fewer people join. I used NHS England's Referral to Treatment (RTT) data to find out which one it was, treating the waiting list the way an accountant treats a control account.
 
-## The research question
+## The question and the short answer
 
-> **Are changes in NHS waiting lists driven by improvements in treatment capacity, or by changes in the number of patients starting treatment pathways?**
+> **When the NHS waiting list falls, is it because more patients are being treated, or because fewer are starting a pathway?**
 
-**What I found:** The project's historical analysis shows that the waiting list contracted during the early COVID-19 period when new RTT pathways fell sharply, then expanded substantially as demand returned. The existing project summary reports approximately **4.4 million** patients waiting before COVID, **3.2 million** during the early pandemic and **7.5 million** in FY 2024/25. This pattern raises an important analytical distinction: a falling waiting list does not necessarily indicate that more patients are being treated. However, these comparisons alone do not prove that referral suppression was the dominant cause in every period.
+**It depends on the period.** The two largest falls between April 2019 and March 2025 had different causes.
 
-**How I investigated it:** I used NHS England's published RTT files to analyse incomplete pathways, treatment activity and new RTT clock starts across reporting periods. Python scripts process the source Excel publications into standardised datasets; a MySQL dimensional model and Databricks SQL workflows support time-series and trust-level comparisons. The repository also contains DAX measures and specifications for a Power BI reporting model.
+- **Early COVID (February to May 2020): fewer people joined.** The list fell from 4.42m to 3.85m while completed treatments dropped by 44%. It only fell because new pathways dropped even more, by 53%. That was not an improvement.
+- **2024/25: more people were treated.** The list fell by about 120,000 over the year. New pathways rose by 2.0% and completed treatments rose by 4.0%. At England level I found no sign that fewer people were starting pathways.
 
-[Read the complete project methodology](project_documentation.md).
+![Line chart of the waiting list, April 2019 to March 2025](screenshots/waiting_list_trend.png)
 
-## Key findings
+![Change in new clock starts, completed pathways and unreported removals in the two falls](screenshots/two_falls_compared.png)
 
-<table width="100%">
-  <thead>
-    <tr>
-      <th align="left" width="37%">Indicator</th>
-      <th align="right" width="21%">Pre-COVID FY 2019/20</th>
-      <th align="right" width="21%">Early COVID Apr–Jun 2020</th>
-      <th align="right" width="21%">FY 2024/25</th>
-    </tr>
-  </thead>
-  <tbody>
-    <tr><td>Patients waiting</td><td align="right">~4.4m</td><td align="right">~3.2m</td><td align="right"><strong>~7.5m</strong></td></tr>
-    <tr><td>New RTT periods per month</td><td align="right">~1.3m</td><td align="right">~0.8m</td><td align="right">~1.4m</td></tr>
-    <tr><td>Patients waiting over 52 weeks</td><td align="right">&lt;2,000</td><td align="right">~21,000</td><td align="right">~300,000+</td></tr>
-    <tr><td>18-week breach rate</td><td align="right">~16%</td><td align="right">~40%</td><td align="right">~38%</td></tr>
-  </tbody>
-</table>
+## Key figures
 
-**Why it matters:** Waiting-list performance needs to be interpreted alongside both incoming pathways and completed treatments. Looking only at the waiting-list total can obscure changes in access and demand.
+| Measure | February 2020 | May 2020 | August 2023 (peak) | March 2025 |
+| --- | ---: | ---: | ---: | ---: |
+| Pathways waiting | 4.42m | 3.85m | 7.75m | 7.42m |
+| Waiting over 18 weeks | 16.8% | 37.8% | 42.0% | 40.2% |
+| Waiting over 52 weeks | 1,613 | 26,717 | 395,170 | 180,243 |
 
-These approximate figures come from the project's existing analysis and have **not been independently recalculated for this README revision**. The columns compare different kinds of periods, so they should not be treated as like-for-like monthly averages without checking the underlying definitions. New RTT periods are *clock starts*, not exclusively GP referrals. See the [full project documentation](project_documentation.md) for assumptions, calculations and context.
+These are month-end figures for England, before NHS England's estimates for providers that did not submit data. They count pathways, not people, because one person can be waiting for more than one treatment.
 
-## Power BI dashboard
+## How I worked it out
 
-**Dashboard publication pending.** The repository includes a [Power BI DAX and report specification](powerbi/measures.md), but no verified published dashboard link or report-page screenshots.
+The waiting list works like a debtors ledger, so I rolled it forward each month:
 
-The designed reporting views cover national waiting-list trends, referral and treatment activity, long waits, regional performance and trust comparisons. Genuine report screenshots and a verified link will be added when available.
+`opening list + new clock starts - completed pathways - unreported removals = closing list`
 
-## Data architecture
+The last line matters. New clock starts are higher than completed pathways in every year, even when the list falls, because some people leave the list without a reported treatment. Comparing only starts and treatments gives the wrong answer.
 
-![NHS Waiting List Analytics pipeline](screenshots/nhs_waiting_list_work_flow.png)
+## How I know the data is right
 
-The project combines Python extraction and transformation with a MySQL reporting model and a parallel Databricks Delta Lake track. For schemas, staging, analytical views and implementation details, see [Project Documentation](project_documentation.md).
+- Weekly bands add up to the published total on every row.
+- Specialties add up to each provider's own total row. That total row is then removed so nobody is counted twice.
+- NHS and independent sector providers are both included.
+- Every month loaded agrees exactly to NHS England's published England totals. The run stops if one does not.
+- The MySQL database repeats the last check after loading.
 
-## Documentation and reproducibility
+## Limitations
 
-| Resource | What it contains |
-| --- | --- |
-| [Project Documentation](project_documentation.md) | NHS RTT context, research design, data preparation, methodology and findings |
-| [Power BI Measures](powerbi/measures.md) | DAX and dashboard design |
-| [Databricks Star Schema](databricks/06_star_schema_relationships.md) | Data model and relationships |
-| [SQL Analytics](sql/analysis.sql) | Waiting-list and pathway analysis queries |
-| [Python Pipeline](python/) | Extraction, processing and database loading scripts |
-| [Exploratory Notebook](notebooks/01_referral_suppression_analysis.ipynb) | Exploratory analysis and supporting charts |
+- **Two provider files are missing:** the waiting list for April 2023 and admitted pathways for May 2023. They show as gaps, not estimates. The roll-forward uses the published totals, so it has no gaps.
+- **The data shows what happened, not why.** Fewer clock starts can mean less illness, people not coming forward or people not being referred.
+- **New clock starts are wider than GP referrals.**
+- **Unreported removals are a balancing figure** that NHS England derives. They include list validation as well as unreported treatment.
+- **February 2024 is a break in the series,** because community service pathways left the data.
 
-**Source:** [NHS England RTT Waiting Times Statistics](https://www.england.nhs.uk/statistics/statistical-work-areas/rtt-waiting-times/).
+## What is in the project
 
-To reproduce the analysis, install the dependencies in `requirements.txt`, configure database credentials using `.env.example` and follow the repository's data preparation and SQL instructions. Some source and output files are large, and the complete environment has not been independently reproduced during this documentation review.
+![Pipeline from NHS England files to MySQL, Databricks and the notebook](screenshots/nhs_waiting_list_work_flow.png)
+
+- **[Python pipeline](python/):** reads the monthly workbooks, checks them and writes clean files. Tested.
+- **[MySQL star schema](sql/):** dimensions, facts, reporting views and [analysis queries](sql/analysis.sql). Tested on MySQL 8.
+- **[Databricks SQL](databricks/):** the same model on Delta tables. Tested on open-source Spark, not yet re-run in Databricks.
+- **[Notebook](notebooks/01_referral_suppression_analysis.ipynb):** the analysis, charts and findings. Tested.
+- **[Power BI measures](powerbi/measures.md):** DAX and a page design only. No report has been built yet.
+
+[Project documentation](project_documentation.md) explains the data, the model and the definitions.
+
+## Run it yourself
+
+The clean data is in the repository, so the notebook runs without downloading anything:
+
+```bash
+pip install -r requirements.txt
+python -m pytest tests
+jupyter notebook notebooks/01_referral_suppression_analysis.ipynb
+```
+
+To build the MySQL database, copy `.env.example` to `.env`, add your details, then:
+
+```bash
+mysql -u root -p < sql/schema.sql      # drops and recreates the project's tables
+mysql -u root -p < sql/etl.sql
+python python/load_to_mysql.py
+mysql -u root -p < sql/analysis.sql
+```
+
+Rebuilding from the raw NHS England files is covered in the [project documentation](project_documentation.md#rebuild-from-the-raw-files).
+
+## Correction, December 2026
+
+An earlier version of this project quoted figures that its data did not support. I rebuilt the pipeline and replaced them. [What was wrong and how I fixed it](project_documentation.md#what-i-corrected).
+
+**Source:** [NHS England RTT Waiting Times](https://www.england.nhs.uk/statistics/statistical-work-areas/rtt-waiting-times/), Open Government Licence v3.0.
 
 ## Author
 
 **Teslim Adeyanju** | [Portfolio](https://adeyanjuteslim.co.uk) | [LinkedIn](https://www.linkedin.com/in/adeyanjuteslimuthman)
-
-[Previous detailed README](docs/readme_history.md)

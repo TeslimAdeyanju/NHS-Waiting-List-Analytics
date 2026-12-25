@@ -1,3 +1,7 @@
+> **Superseded in December 2026.** This is the old README, kept for the record. Its figures, its date range and its referral-to-treatment ratio were wrong, and the Power BI dashboard it describes was never built. Use the [current README](../README.md) and see [what I corrected](../project_documentation.md#what-i-corrected).
+
+---
+
 # NHS Waiting List Analytics
 
 > **The NHS waiting list grew from 4.4 million in March 2020 to 7.7 million by September 2023 — even as referrals collapsed 40% during COVID.**

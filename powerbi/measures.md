@@ -1,385 +1,137 @@
-# Power BI DAX Measures
-## NHS Waiting List Analytics Dashboard
+# Power BI: DAX Measures and Page Design
 
-All measures connect to the `v_monthly_summary` and `v_national_monthly` views
-via DirectQuery or imported mode from MySQL.
+**Status: design only.** No report has been built and these measures have not been run in a Power BI model. Test them against the MySQL views before relying on them.
 
----
+## Model
 
-## Table of Contents
+| Table | Source | Relationship |
+| --- | --- | --- |
+| `dim_date` | MySQL | Mark as the date table on `full_date` |
+| `v_monthly_summary` | MySQL | `full_date` to `dim_date[full_date]`, many to one |
+| `v_list_movement` | MySQL | `full_date` to `dim_date[full_date]`, one to one, filtering from `dim_date` only |
 
-1. [Core KPI Cards](#1-core-kpi-cards)
-2. [Waiting List Trend](#2-waiting-list-trend)
-3. [Referral vs Treatment Analysis](#3-referral-vs-treatment-analysis)
-4. [Long Waiter Metrics](#4-long-waiter-metrics)
-5. [Efficiency Ratios](#5-efficiency-ratios)
-6. [Regional Benchmarking](#6-regional-benchmarking)
-7. [Time Intelligence](#7-time-intelligence)
-8. [Dashboard Layout Guide](#8-dashboard-layout-guide)
+Region, provider and specialty are already columns in `v_monthly_summary`. `v_list_movement` is for England only, so do not slice it by region or specialty.
 
----
+## The one rule that matters
 
-## 1. Core KPI Cards
+The waiting list is a balance, like cash at bank. Adding January's balance to February's means nothing. Any measure of the list must therefore pick one month, while treatments and clock starts can be added across months.
 
-### Total Patients Waiting
+## 1. Waiting list (balances)
+
 ```dax
-[Total Waiting] =
-SUM ( v_monthly_summary[total_waiting] )
-```
-
-### Patients Waiting Over 18 Weeks
-```dax
-[Waiting Over 18 Weeks] =
-SUM ( v_monthly_summary[waiting_over_18wks] )
-```
-
-### Patients Waiting Over 52 Weeks (Long Waiters)
-```dax
-[Long Waiters 52+] =
-SUM ( v_monthly_summary[waiting_over_52wks] )
-```
-
-### Total Treatments This Period
-```dax
-[Total Treated] =
-SUM ( v_monthly_summary[total_completed] )
-```
-
-### New Referrals This Period
-```dax
-[New Referrals] =
-SUM ( v_monthly_summary[new_rtt_periods] )
-```
-
----
-
-## 2. Waiting List Trend
-
-### 18-Week Breach Rate (%)
-```dax
-[Breach Rate %] =
-DIVIDE (
-    [Waiting Over 18 Weeks],
-    [Total Waiting],
-    0
-) * 100
-```
-
-### Long Waiter Rate (%)
-```dax
-[Long Waiter Rate %] =
-DIVIDE (
-    [Long Waiters 52+],
-    [Total Waiting],
-    0
-) * 100
-```
-
-### Month-on-Month Change in Waiting List
-```dax
-[Waiting List MoM Change] =
-VAR CurrentTotal = [Total Waiting]
-VAR PreviousMonth =
-    CALCULATE (
-        [Total Waiting],
-        DATEADD ( dim_date[full_date], -1, MONTH )
-    )
-RETURN
-    CurrentTotal - PreviousMonth
-```
-
-### Year-on-Year Change in Waiting List
-```dax
-[Waiting List YoY Change] =
-VAR CurrentTotal = [Total Waiting]
-VAR PriorYear =
-    CALCULATE (
-        [Total Waiting],
-        SAMEPERIODLASTYEAR ( dim_date[full_date] )
-    )
-RETURN
-    CurrentTotal - PriorYear
-```
-
-### Waiting List YoY Change %
-```dax
-[Waiting List YoY %] =
-DIVIDE (
-    [Waiting List YoY Change],
-    CALCULATE (
-        [Total Waiting],
-        SAMEPERIODLASTYEAR ( dim_date[full_date] )
-    ),
-    BLANK ()
-) * 100
-```
-
----
-
-## 3. Referral vs Treatment Analysis
-
-> **This is the core analytical section.**
-> These measures expose the gap between demand (referrals) and supply (treatments).
-
-### Referral-to-Treatment Ratio
-```dax
--- > 1.0: more people joining the list than being treated (list growing)
--- < 1.0: more people treated than referred (list shrinking)
--- KEY INSIGHT: if ratio drops AND list shrinks, demand is being suppressed
-
-[Referral to Treatment Ratio] =
-DIVIDE (
-    [New Referrals],
-    [Total Treated],
-    BLANK ()
-)
-```
-
-### Net Flow (Referrals minus Treatments)
-```dax
--- Positive = list is growing; Negative = list is shrinking
-[Net Flow] =
-[New Referrals] - [Total Treated]
-```
-
-### Referral Index vs Pre-COVID Baseline
-```dax
--- Compares current referral volume to Jan 2020 (pre-COVID baseline = 100)
-[Referral Index vs Jan2020] =
-VAR Baseline =
-    CALCULATE (
-        [New Referrals],
-        dim_date[full_date] = DATE ( 2020, 1, 1 )
-    )
-RETURN
-    DIVIDE ( [New Referrals], Baseline, BLANK () ) * 100
-```
-
-### Treatment Index vs Pre-COVID Baseline
-```dax
-[Treatment Index vs Jan2020] =
-VAR Baseline =
-    CALCULATE (
-        [Total Treated],
-        dim_date[full_date] = DATE ( 2020, 1, 1 )
-    )
-RETURN
-    DIVIDE ( [Total Treated], Baseline, BLANK () ) * 100
-```
-
-### Referral Suppression Signal
-```dax
--- High positive = referrals growing faster than treatments
--- Large negative = treatments massively outpacing referrals
---   → possible referral gatekeeping or working down the backlog
-[Referral Suppression Signal] =
-[New Referrals] - [Total Treated]
-```
-
-### Throughput Rate (%)
-```dax
--- What % of new referrals get treated in the same period?
-[Throughput Rate %] =
-DIVIDE (
-    [Total Treated],
-    [New Referrals],
-    0
-) * 100
-```
-
----
-
-## 4. Long Waiter Metrics
-
-### Long Waiter MoM Change
-```dax
-[Long Waiter MoM Change] =
-VAR Current = [Long Waiters 52+]
-VAR Prev =
-    CALCULATE (
-        [Long Waiters 52+],
-        DATEADD ( dim_date[full_date], -1, MONTH )
-    )
-RETURN
-    Current - Prev
-```
-
-### Long Waiter Reduction Rate (12-month rolling)
-```dax
-[Long Waiter 12M Reduction] =
-VAR Current = [Long Waiters 52+]
-VAR Year1Ago =
-    CALCULATE (
-        [Long Waiters 52+],
-        DATEADD ( dim_date[full_date], -12, MONTH )
-    )
-RETURN
-    DIVIDE ( Current - Year1Ago, Year1Ago, BLANK () ) * 100
-```
-
----
-
-## 5. Efficiency Ratios
-
-### Admitted Pathway Share (%)
-```dax
--- What proportion of treatments required a hospital admission?
-[Admitted Pathway Share %] =
-DIVIDE (
-    SUM ( v_monthly_summary[completed_admitted] ),
-    [Total Treated],
-    0
-) * 100
-```
-
-### Average Median Wait (Weeks)
-```dax
-[Avg Median Wait Weeks] =
-AVERAGEX (
-    SUMMARIZE (
-        v_monthly_summary,
-        dim_date[full_date],
-        dim_trust[trust_name],
-        dim_treatment_function[treatment_function_name]
-    ),
-    CALCULATE ( AVERAGE ( v_monthly_summary[avg_median_wait_weeks] ) )
-)
-```
-
-### 92nd Percentile Wait (Weeks)
-```dax
--- NHS target: 92% of patients treated within 18 weeks
-[Avg P92 Wait Weeks] =
-AVERAGE ( v_monthly_summary[avg_p92_wait_weeks] )
-```
-
----
-
-## 6. Regional Benchmarking
-
-### Regional Breach Rate (for map visual)
-```dax
-[Regional Breach Rate %] =
-DIVIDE (
-    CALCULATE (
-        [Waiting Over 18 Weeks],
-        ALLEXCEPT ( dim_region, dim_region[region_name] )
-    ),
-    CALCULATE (
-        [Total Waiting],
-        ALLEXCEPT ( dim_region, dim_region[region_name] )
-    ),
-    0
-) * 100
-```
-
-### Region vs National Breach Rate
-```dax
-[vs National Breach Rate] =
-[Breach Rate %]
-    - CALCULATE ( [Breach Rate %], ALL ( dim_region ) )
-```
-
-### Regional Referral Index
-```dax
--- 1.0 = exactly at national average; > 1.0 = above average referrals
-[Regional Referral Index] =
-DIVIDE (
-    [New Referrals],
-    CALCULATE ( [New Referrals], ALL ( dim_region ) )
-        / DISTINCTCOUNT ( dim_region[region_name] ),
-    BLANK ()
-)
-```
-
----
-
-## 7. Time Intelligence
-
-### Rolling 3-Month Average (Waiting List)
-```dax
-[Waiting List 3M Rolling Avg] =
-AVERAGEX (
-    DATESINPERIOD (
-        dim_date[full_date],
-        LASTDATE ( dim_date[full_date] ),
-        -3,
-        MONTH
-    ),
-    CALCULATE ( [Total Waiting] )
-)
-```
-
-### Rolling 12-Month Average (Referrals)
-```dax
-[Referrals 12M Rolling Avg] =
-AVERAGEX (
-    DATESINPERIOD (
-        dim_date[full_date],
-        LASTDATE ( dim_date[full_date] ),
-        -12,
-        MONTH
-    ),
-    CALCULATE ( [New Referrals] )
-)
-```
-
-### Financial Year-to-Date Treated
-```dax
-[FY-TD Treated] =
+-- The latest month in the filter that has waiting list data.
+-- April 2023 has no provider file, so skip blanks instead of using the last date.
+Last Waiting Month =
 CALCULATE (
-    [Total Treated],
-    DATESYTD ( dim_date[full_date], "31-3" )   -- UK financial year ends 31 March
+    MAX ( v_monthly_summary[full_date] ),
+    NOT ISBLANK ( v_monthly_summary[total_waiting] )
 )
 ```
 
----
+```dax
+-- The closing balance: a full year shows its last month, not twelve months added up.
+Total Waiting =
+VAR LastMonth = [Last Waiting Month]
+RETURN
+    CALCULATE (
+        SUM ( v_monthly_summary[total_waiting] ),
+        dim_date[full_date] = LastMonth
+    )
+```
 
-## 8. Dashboard Layout Guide
+```dax
+Waiting Over 18 Weeks =
+VAR LastMonth = [Last Waiting Month]
+RETURN
+    CALCULATE (
+        SUM ( v_monthly_summary[waiting_over_18wks] ),
+        dim_date[full_date] = LastMonth
+    )
+```
 
-### Recommended Pages
+```dax
+Waiting Over 52 Weeks =
+VAR LastMonth = [Last Waiting Month]
+RETURN
+    CALCULATE (
+        SUM ( v_monthly_summary[waiting_over_52wks] ),
+        dim_date[full_date] = LastMonth
+    )
+```
 
-**Page 1 — National Overview**
-- KPI Cards: Total Waiting | Long Waiters | Breach Rate % | New Referrals | Total Treated
-- Line chart: Waiting list + New Referrals + Total Treated (all on one axis, 2015–2025)
-- Shaded COVID period (Mar 2020 – Mar 2022)
-- Annotation: "Referrals dropped 40% in COVID — list is now bigger than ever"
+```dax
+-- Format as a percentage. The standard allows no more than 8%.
+Breach Rate =
+DIVIDE ( [Waiting Over 18 Weeks], [Total Waiting] )
+```
 
-**Page 2 — The Core Insight: Referrals vs Reality**
-- Dual-axis line chart:
-  - Left axis: New Referrals (bar)
-  - Right axis: Total Waiting (line)
-  - Insight: "Referrals suppressed → list appears to stabilise"
-- Scatter plot: Referral Index vs Breach Rate by Trust
-- Card: Referral-to-Treatment Ratio with trend arrow
+```dax
+-- Blank when either month is missing, so a gap is not shown as a fall to zero.
+Waiting List YoY Change =
+VAR ThisYear = [Total Waiting]
+VAR LastYear = CALCULATE ( [Total Waiting], SAMEPERIODLASTYEAR ( dim_date[full_date] ) )
+RETURN
+    IF ( NOT ISBLANK ( ThisYear ) && NOT ISBLANK ( LastYear ), ThisYear - LastYear )
+```
 
-**Page 3 — Long Waiter Deep Dive**
-- Area chart: 52-week waiters over time by specialty
-- Clustered bar: Top 10 specialties by long waiter count
-- Waterfall: MoM change (new long waiters vs cleared)
-- Card: "Peak 52+ week waiters: [value] in [month]"
+## 2. Activity (flows)
 
-**Page 4 — Regional Scorecard**
-- Filled map (UK regions): shaded by Breach Rate %
-- Matrix: Region × Financial Year → Breach Rate, Throughput Rate, Long Waiter %
-- Bar chart: Regional referral index vs national average
+```dax
+New Clock Starts = SUM ( v_monthly_summary[new_rtt_periods] )
+```
 
-**Page 5 — Trust Performance League Table**
-- Table: Trust | Region | Breach Rate | Throughput | Median Wait | Referral Signal
-- Conditional formatting: red = poor, green = strong
-- Slicer: Financial Year, Region, Specialty Group
+```dax
+-- Admitted figures are missing for May 2023, so 2023/24 is understated here.
+-- Use the roll-forward measures below for an England total with no gap.
+Completed Pathways =
+SUM ( v_monthly_summary[completed_admitted] )
+    + SUM ( v_monthly_summary[completed_non_admitted] )
+```
 
-### Slicer Panel (all pages)
-- Financial Year (multi-select)
-- NHS Region
-- Specialty Group (Surgical / Medical / Mental Health)
-- COVID Period (Yes / No)
-- Trust (search box)
+```dax
+-- Year to date for a financial year that ends on 31 March
+Completed Pathways FYTD =
+CALCULATE ( [Completed Pathways], DATESYTD ( dim_date[full_date], "31/3" ) )
+```
 
-### Colour Palette
-- NHS Blue:      `#005EB8`
-- NHS Dark Blue: `#003087`
-- NHS Warm Red:  `#DA291C` (breach/risk)
-- NHS Green:     `#007F3B` (on-target)
-- NHS Mid Grey:  `#768692`
-- Background:    `#F0F4F5`
+## 3. Roll-forward (England only)
+
+```dax
+Closing List =
+CALCULATE (
+    SUM ( v_list_movement[closing_waiting] ),
+    LASTNONBLANK ( dim_date[full_date], CALCULATE ( COUNTROWS ( v_list_movement ) ) )
+)
+```
+
+```dax
+Starts (England) = SUM ( v_list_movement[new_rtt_periods] )
+```
+
+```dax
+Completed (England) = SUM ( v_list_movement[total_completed] )
+```
+
+```dax
+Unreported Removals (England) = SUM ( v_list_movement[unreported_removals] )
+```
+
+```dax
+-- Use in a waterfall. New starts less treatments alone would always look like growth.
+Net Change (England) = SUM ( v_list_movement[net_change] )
+```
+
+## 4. Page design
+
+| Page | Question it answers | Main visuals |
+| --- | --- | --- |
+| 1. Overview | How big is the list and is it falling? | KPI cards, waiting list trend |
+| 2. What moved it | Were more people treated, or did fewer join? | Yearly waterfall: opening, starts, completed, unreported removals, closing |
+| 3. Long waits | How many people wait over 18 and 52 weeks? | Trend lines, specialties by long waits |
+| 4. Regions | Where are waits longest? | Region by financial year matrix |
+| 5. Providers | How do providers compare? | League table with a minimum list size |
+
+Notes for the page text:
+- Say "pathways", not "patients". One person can have more than one.
+- Mark February 2024, when community services left the data.
+- Label April and May 2023 as missing where a provider level visual shows a gap.

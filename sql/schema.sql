@@ -1,12 +1,15 @@
 -- ============================================================
 -- NHS Waiting List Analytics - Star Schema
--- Database: nhs_waiting_list_db
--- Purpose: Analyse RTT waiting list dynamics, referral behaviour,
---          and system incentive effects across NHS England Trusts
--- Author:   Teslim Uthman Adeyanju
+-- Database: nhs_waiting_list_db (MySQL 8)
 -- Source:   NHS England RTT Statistics
 --           https://www.england.nhs.uk/statistics/statistical-work-areas/rtt-waiting-times/
--- Date:     April 2026
+--
+-- WARNING: this script drops and recreates every table. Nothing is lost that
+-- cannot be rebuilt, because every row comes from data/databricks_data.
+--
+-- The dimensions are not seeded here. python/export_dimensions.py builds them once
+-- and both MySQL and Databricks load the same files, so there is one version of
+-- each region, band and specialty rather than two that can disagree.
 -- ============================================================
 
 CREATE DATABASE IF NOT EXISTS nhs_waiting_list_db
@@ -15,247 +18,127 @@ CREATE DATABASE IF NOT EXISTS nhs_waiting_list_db
 
 USE nhs_waiting_list_db;
 
+-- Facts first, because they hold the foreign keys.
+DROP TABLE IF EXISTS fact_rtt_incomplete, fact_rtt_completed, fact_rtt_new_periods;
+DROP TABLE IF EXISTS dim_trust;
+DROP TABLE IF EXISTS dim_date, dim_region, dim_treatment_function, dim_wait_band, ref_published_totals;
+
+
 -- ============================================================
 -- DIMENSION TABLES
 -- ============================================================
 
--- dim_date: Calendar dimension covering the full RTT reporting period
-CREATE TABLE IF NOT EXISTS dim_date (
-    date_key            INT PRIMARY KEY COMMENT 'Surrogate key: YYYYMM',
-    full_date           DATE         NOT NULL COMMENT 'First day of reporting month',
+CREATE TABLE dim_date (
+    date_key            INT          PRIMARY KEY COMMENT 'YYYYMM',
+    full_date           DATE         NOT NULL UNIQUE COMMENT 'First day of the reporting month',
     year                SMALLINT     NOT NULL,
-    quarter             TINYINT      NOT NULL COMMENT '1-4',
-    month               TINYINT      NOT NULL COMMENT '1-12',
+    quarter             TINYINT      NOT NULL,
+    month               TINYINT      NOT NULL,
     month_name          VARCHAR(10)  NOT NULL,
-    financial_year      VARCHAR(9)   NOT NULL COMMENT 'e.g. 2023/24 (Apr-Mar)',
-    financial_quarter   VARCHAR(6)   NOT NULL COMMENT 'e.g. Q1 2324',
-    is_covid_period     TINYINT(1)   NOT NULL DEFAULT 0 COMMENT '1 = Mar 2020 – Mar 2022',
+    financial_year      VARCHAR(7)   NOT NULL COMMENT 'April to March, e.g. 2023/24',
+    financial_quarter   VARCHAR(7)   NOT NULL COMMENT 'e.g. Q1 2324',
+    is_covid_period     TINYINT(1)   NOT NULL COMMENT '1 = March 2020 to March 2022'
+) COMMENT='One row per month';
 
-    INDEX idx_year        (year),
-    INDEX idx_fin_year    (financial_year),
-    INDEX idx_full_date   (full_date)
-) ENGINE=InnoDB
-  CHARSET=utf8mb4
-  COMMENT='Calendar dimension — one row per reporting month';
-
-
--- dim_trust: NHS Trust/commissioner dimension
-CREATE TABLE IF NOT EXISTS dim_trust (
-    trust_key           INT AUTO_INCREMENT PRIMARY KEY,
-    trust_code          VARCHAR(10)  NOT NULL UNIQUE COMMENT 'ODS code, e.g. RJ1',
-    trust_name          VARCHAR(200) NOT NULL,
-    trust_type          VARCHAR(50)  COMMENT 'Acute / Mental Health / Community / Specialist',
-    region_key          INT          NOT NULL COMMENT 'FK → dim_region',
-    is_active           TINYINT(1)   NOT NULL DEFAULT 1,
-    created_at          TIMESTAMP    DEFAULT CURRENT_TIMESTAMP,
-
-    INDEX idx_trust_code (trust_code),
-    INDEX idx_region     (region_key)
-) ENGINE=InnoDB
-  CHARSET=utf8mb4
-  COMMENT='NHS Trust dimension — organisational reference';
-
-
--- dim_region: NHS England regional dimension
-CREATE TABLE IF NOT EXISTS dim_region (
-    region_key          INT AUTO_INCREMENT PRIMARY KEY,
+CREATE TABLE dim_region (
+    region_key          INT          PRIMARY KEY,
     region_code         VARCHAR(10)  NOT NULL UNIQUE,
-    region_name         VARCHAR(100) NOT NULL,
-    nhs_region_abbrev   VARCHAR(10)  COMMENT 'e.g. NHSE-NW',
+    region_name         VARCHAR(100) NOT NULL
+) COMMENT='The seven NHS England regions';
 
-    INDEX idx_region_code (region_code)
-) ENGINE=InnoDB
-  CHARSET=utf8mb4
-  COMMENT='NHS England regional boundaries';
+CREATE TABLE dim_trust (
+    trust_key           INT          PRIMARY KEY,
+    trust_code          VARCHAR(10)  NOT NULL UNIQUE COMMENT 'ODS code, e.g. R1H = Barts Health',
+    trust_name          VARCHAR(200) NOT NULL,
+    provider_type       VARCHAR(30)  NOT NULL COMMENT 'NHS or Independent sector',
+    region_key          INT          NOT NULL COMMENT 'Latest region; facts hold the region of the month',
+    is_active           TINYINT(1)   NOT NULL COMMENT '1 = listed in the latest month loaded',
+    FOREIGN KEY (region_key) REFERENCES dim_region (region_key)
+) COMMENT='Every provider, NHS and independent sector';
 
-
--- dim_treatment_function: Clinical specialty dimension
-CREATE TABLE IF NOT EXISTS dim_treatment_function (
-    treatment_function_key  INT AUTO_INCREMENT PRIMARY KEY,
-    treatment_function_code VARCHAR(10)  NOT NULL UNIQUE COMMENT 'e.g. 100 = General Surgery',
+CREATE TABLE dim_treatment_function (
+    treatment_function_key  INT          PRIMARY KEY,
+    treatment_function_code VARCHAR(10)  NOT NULL UNIQUE COMMENT 'As published, e.g. C_100',
     treatment_function_name VARCHAR(200) NOT NULL,
-    specialty_group         VARCHAR(100) COMMENT 'Surgical / Medical / Diagnostic / Mental Health',
+    specialty_group         VARCHAR(30)  NOT NULL
+) COMMENT='Specialties. The published C_999 total row is never loaded.';
 
-    INDEX idx_tf_code (treatment_function_code)
-) ENGINE=InnoDB
-  CHARSET=utf8mb4
-  COMMENT='Clinical specialty/treatment function reference';
+CREATE TABLE dim_wait_band (
+    wait_band_key       INT          PRIMARY KEY,
+    band_label          VARCHAR(30)  NOT NULL UNIQUE,
+    lower_weeks         SMALLINT     NOT NULL COMMENT 'First week of waiting in the band',
+    upper_weeks         SMALLINT     NULL     COMMENT 'Last week in the band; NULL = open-ended',
+    is_breach           TINYINT(1)   NOT NULL COMMENT '1 = over 18 weeks',
+    is_long_waiter      TINYINT(1)   NOT NULL COMMENT '1 = over 52 weeks'
+) COMMENT='Waiting time bands';
 
-
--- dim_wait_band: Waiting time band dimension (aligns to NHS reporting bands)
-CREATE TABLE IF NOT EXISTS dim_wait_band (
-    wait_band_key       INT AUTO_INCREMENT PRIMARY KEY,
-    band_label          VARCHAR(30)  NOT NULL UNIQUE COMMENT 'e.g. 0-18 weeks',
-    lower_weeks         SMALLINT     NOT NULL COMMENT 'inclusive lower bound',
-    upper_weeks         SMALLINT              COMMENT 'NULL = open-ended (52+)',
-    is_breach           TINYINT(1)   NOT NULL DEFAULT 0 COMMENT '1 = breaches 18-week standard',
-    is_long_waiter      TINYINT(1)   NOT NULL DEFAULT 0 COMMENT '1 = 52+ weeks (tracked separately by NHSE)'
-) ENGINE=InnoDB
-  CHARSET=utf8mb4
-  COMMENT='Waiting time banding reference — mirrors NHS England RTT bands';
+-- NHS England's own England totals: the control account the facts must agree to.
+CREATE TABLE ref_published_totals (
+    period_date             DATE PRIMARY KEY,
+    waiting_within_18_wks   INT NOT NULL,
+    waiting_over_18_wks     INT NOT NULL,
+    waiting_over_52_wks     INT NOT NULL,
+    total_waiting           INT NOT NULL,
+    completed_admitted      INT NOT NULL,
+    completed_non_admitted  INT NOT NULL,
+    new_rtt_periods         INT NOT NULL,
+    unreported_removals     INT NOT NULL COMMENT 'Left the list without a reported treatment'
+) COMMENT='Published totals before estimates for providers that did not submit';
 
 
 -- ============================================================
 -- FACT TABLES
+-- region_key is the provider's region in that month. A few providers changed region.
+-- The unique keys stop a month being loaded twice.
 -- ============================================================
 
--- fact_rtt_incomplete: Monthly snapshot of patients still on a waiting list
--- (incomplete RTT pathways — the "waiting list" headline figure)
-CREATE TABLE IF NOT EXISTS fact_rtt_incomplete (
-    rtt_incomplete_key          BIGINT AUTO_INCREMENT PRIMARY KEY,
+-- The waiting list is a balance at each month end, like a debtors ledger split by age.
+-- It can be added across providers, but never across months.
+CREATE TABLE fact_rtt_incomplete (
+    date_key                INT NOT NULL,
+    trust_key               INT NOT NULL,
+    region_key              INT NOT NULL,
+    treatment_function_key  INT NOT NULL,
+    wait_band_key           INT NOT NULL,
+    patients_waiting        INT NOT NULL CHECK (patients_waiting > 0),
+    PRIMARY KEY (date_key, trust_key, treatment_function_key, wait_band_key),
+    FOREIGN KEY (date_key)               REFERENCES dim_date (date_key),
+    FOREIGN KEY (trust_key)              REFERENCES dim_trust (trust_key),
+    FOREIGN KEY (region_key)             REFERENCES dim_region (region_key),
+    FOREIGN KEY (treatment_function_key) REFERENCES dim_treatment_function (treatment_function_key),
+    FOREIGN KEY (wait_band_key)          REFERENCES dim_wait_band (wait_band_key)
+) COMMENT='Month-end waiting list by wait band';
 
-    -- Dimension keys
-    date_key                    INT         NOT NULL COMMENT 'FK → dim_date',
-    trust_key                   INT         NOT NULL COMMENT 'FK → dim_trust',
-    treatment_function_key      INT         NOT NULL COMMENT 'FK → dim_treatment_function',
-    wait_band_key               INT         NOT NULL COMMENT 'FK → dim_wait_band',
+-- Completed pathways are a flow, so months can be added together.
+CREATE TABLE fact_rtt_completed (
+    date_key                 INT         NOT NULL,
+    trust_key                INT         NOT NULL,
+    region_key               INT         NOT NULL,
+    treatment_function_key   INT         NOT NULL,
+    pathway_type             VARCHAR(12) NOT NULL COMMENT 'Admitted or Non-Admitted',
+    total_completed          INT         NOT NULL CHECK (total_completed > 0),
+    completed_within_18_wks  INT         NOT NULL,
+    completed_over_52_wks    INT         NOT NULL,
+    unknown_clock_start      INT         NOT NULL COMMENT 'Completed, but with no known waiting time',
+    median_wait_weeks        DECIMAL(7,2) NULL COMMENT 'Do not average: medians cannot be combined',
+    percentile_95_wait_weeks DECIMAL(7,2) NULL COMMENT 'NHS England publishes the 95th here, not the 92nd',
+    PRIMARY KEY (date_key, trust_key, treatment_function_key, pathway_type),
+    FOREIGN KEY (date_key)               REFERENCES dim_date (date_key),
+    FOREIGN KEY (trust_key)              REFERENCES dim_trust (trust_key),
+    FOREIGN KEY (region_key)             REFERENCES dim_region (region_key),
+    FOREIGN KEY (treatment_function_key) REFERENCES dim_treatment_function (treatment_function_key)
+) COMMENT='Pathways completed in the month, admitted and non-admitted';
 
-    -- Measures
-    patients_waiting            INT         NOT NULL DEFAULT 0 COMMENT 'Patients on list in this wait band',
-
-    -- Metadata
-    data_source                 VARCHAR(50) NOT NULL DEFAULT 'NHS England RTT',
-    load_timestamp              TIMESTAMP   DEFAULT CURRENT_TIMESTAMP,
-
-    -- Constraints
-    CHECK (patients_waiting >= 0),
-
-    -- Indexes
-    INDEX idx_incomplete_date   (date_key),
-    INDEX idx_incomplete_trust  (trust_key),
-    INDEX idx_incomplete_tf     (treatment_function_key),
-    INDEX idx_incomplete_band   (wait_band_key),
-
-    FOREIGN KEY (date_key)               REFERENCES dim_date(date_key),
-    FOREIGN KEY (trust_key)              REFERENCES dim_trust(trust_key),
-    FOREIGN KEY (treatment_function_key) REFERENCES dim_treatment_function(treatment_function_key),
-    FOREIGN KEY (wait_band_key)          REFERENCES dim_wait_band(wait_band_key)
-) ENGINE=InnoDB
-  CHARSET=utf8mb4
-  COMMENT='Fact: monthly incomplete RTT pathways (patients still waiting) by wait band';
-
-
--- fact_rtt_completed: Monthly completed RTT pathways (patients treated/discharged)
-CREATE TABLE IF NOT EXISTS fact_rtt_completed (
-    rtt_completed_key           BIGINT AUTO_INCREMENT PRIMARY KEY,
-
-    -- Dimension keys
-    date_key                    INT         NOT NULL COMMENT 'FK → dim_date',
-    trust_key                   INT         NOT NULL COMMENT 'FK → dim_trust',
-    treatment_function_key      INT         NOT NULL COMMENT 'FK → dim_treatment_function',
-    wait_band_key               INT         NOT NULL COMMENT 'FK → dim_wait_band',
-
-    -- Measures: admitted vs non-admitted completed pathways
-    completed_admitted          INT         NOT NULL DEFAULT 0 COMMENT 'Elective inpatient/daycase admissions',
-    completed_non_admitted      INT         NOT NULL DEFAULT 0 COMMENT 'Outpatient first consultations',
-    total_completed             INT         GENERATED ALWAYS AS (completed_admitted + completed_non_admitted) STORED,
-
-    -- Derived wait percentiles (populated from published summary files)
-    median_wait_weeks           DECIMAL(6,2)         COMMENT 'Median wait for completed pathways',
-    percentile_92_wait_weeks    DECIMAL(6,2)         COMMENT '92nd percentile wait (18-wk standard proxy)',
-
-    -- Metadata
-    data_source                 VARCHAR(50) NOT NULL DEFAULT 'NHS England RTT',
-    load_timestamp              TIMESTAMP   DEFAULT CURRENT_TIMESTAMP,
-
-    CHECK (completed_admitted     >= 0),
-    CHECK (completed_non_admitted >= 0),
-
-    INDEX idx_completed_date    (date_key),
-    INDEX idx_completed_trust   (trust_key),
-    INDEX idx_completed_tf      (treatment_function_key),
-
-    FOREIGN KEY (date_key)               REFERENCES dim_date(date_key),
-    FOREIGN KEY (trust_key)              REFERENCES dim_trust(trust_key),
-    FOREIGN KEY (treatment_function_key) REFERENCES dim_treatment_function(treatment_function_key),
-    FOREIGN KEY (wait_band_key)          REFERENCES dim_wait_band(wait_band_key)
-) ENGINE=InnoDB
-  CHARSET=utf8mb4
-  COMMENT='Fact: monthly completed RTT pathways (treatments) — admitted and non-admitted';
-
-
--- fact_rtt_new_periods: Monthly new RTT clock starts (proxy for referral demand)
--- This is the key table for detecting referral suppression vs genuine demand reduction
-CREATE TABLE IF NOT EXISTS fact_rtt_new_periods (
-    rtt_new_key                 BIGINT AUTO_INCREMENT PRIMARY KEY,
-
-    -- Dimension keys
-    date_key                    INT         NOT NULL COMMENT 'FK → dim_date',
-    trust_key                   INT         NOT NULL COMMENT 'FK → dim_trust',
-    treatment_function_key      INT         NOT NULL COMMENT 'FK → dim_treatment_function',
-
-    -- Measures
-    new_rtt_periods             INT         NOT NULL DEFAULT 0 COMMENT 'New clock starts = referrals accepted into RTT',
-
-    CHECK (new_rtt_periods >= 0),
-
-    INDEX idx_new_date           (date_key),
-    INDEX idx_new_trust          (trust_key),
-    INDEX idx_new_tf             (treatment_function_key),
-
-    FOREIGN KEY (date_key)               REFERENCES dim_date(date_key),
-    FOREIGN KEY (trust_key)              REFERENCES dim_trust(trust_key),
-    FOREIGN KEY (treatment_function_key) REFERENCES dim_treatment_function(treatment_function_key)
-) ENGINE=InnoDB
-  CHARSET=utf8mb4
-  COMMENT='Fact: monthly new RTT clock starts — proxy for referral/demand volume';
-
-
--- ============================================================
--- REFERENCE DATA: SEED INSERTS
--- ============================================================
-
--- NHS England Regions (7 regions as of 2023)
-INSERT INTO dim_region (region_code, region_name, nhs_region_abbrev) VALUES
-    ('Y56', 'North East and Yorkshire',   'NHSE-NEY'),
-    ('Y58', 'North West',                 'NHSE-NW'),
-    ('Y59', 'Midlands',                   'NHSE-MID'),
-    ('Y60', 'East of England',            'NHSE-EOE'),
-    ('Y61', 'London',                     'NHSE-LON'),
-    ('Y62', 'South East',                 'NHSE-SE'),
-    ('Y63', 'South West',                 'NHSE-SW')
-ON DUPLICATE KEY UPDATE region_name = VALUES(region_name);
-
-
--- NHS RTT Wait Bands (aligned to NHSE published breakdown)
-INSERT INTO dim_wait_band (band_label, lower_weeks, upper_weeks, is_breach, is_long_waiter) VALUES
-    ('0-5 weeks',       0,   5,  0, 0),
-    ('6-10 weeks',      6,  10,  0, 0),
-    ('11-15 weeks',    11,  15,  0, 0),
-    ('16-18 weeks',    16,  18,  0, 0),
-    ('19-23 weeks',    19,  23,  1, 0),
-    ('24-28 weeks',    24,  28,  1, 0),
-    ('29-33 weeks',    29,  33,  1, 0),
-    ('34-38 weeks',    34,  38,  1, 0),
-    ('39-43 weeks',    39,  43,  1, 0),
-    ('44-48 weeks',    44,  48,  1, 0),
-    ('49-52 weeks',    49,  52,  1, 0),
-    ('52+ weeks',      52, NULL, 1, 1)
-ON DUPLICATE KEY UPDATE band_label = VALUES(band_label);
-
-
--- High-volume treatment functions (top specialties by RTT volume)
-INSERT INTO dim_treatment_function (treatment_function_code, treatment_function_name, specialty_group) VALUES
-    ('100', 'General Surgery',              'Surgical'),
-    ('101', 'Urology',                      'Surgical'),
-    ('110', 'Trauma and Orthopaedic',       'Surgical'),
-    ('120', 'Ear Nose and Throat (ENT)',     'Surgical'),
-    ('130', 'Ophthalmology',                'Surgical'),
-    ('140', 'Oral Surgery',                 'Surgical'),
-    ('150', 'Neurosurgery',                 'Surgical'),
-    ('160', 'Plastic Surgery',              'Surgical'),
-    ('170', 'Cardiothoracic Surgery',       'Surgical'),
-    ('300', 'General Medicine',             'Medical'),
-    ('301', 'Gastroenterology',             'Medical'),
-    ('320', 'Cardiology',                   'Medical'),
-    ('330', 'Dermatology',                  'Medical'),
-    ('340', 'Respiratory Medicine',         'Medical'),
-    ('400', 'Neurology',                    'Medical'),
-    ('410', 'Rheumatology',                 'Medical'),
-    ('420', 'Endocrinology',                'Medical'),
-    ('501', 'Obstetrics',                   'Medical'),
-    ('502', 'Gynaecology',                  'Surgical'),
-    ('711', 'Clinical Psychology',          'Mental Health'),
-    ('800', 'Clinical Oncology',            'Medical'),
-    ('502', 'Gynaecology',                  'Surgical')
-ON DUPLICATE KEY UPDATE treatment_function_name = VALUES(treatment_function_name);
+-- A clock start is not the same as a GP referral, but it is the closest published measure.
+CREATE TABLE fact_rtt_new_periods (
+    date_key                INT NOT NULL,
+    trust_key               INT NOT NULL,
+    region_key              INT NOT NULL,
+    treatment_function_key  INT NOT NULL,
+    new_rtt_periods         INT NOT NULL CHECK (new_rtt_periods > 0),
+    PRIMARY KEY (date_key, trust_key, treatment_function_key),
+    FOREIGN KEY (date_key)               REFERENCES dim_date (date_key),
+    FOREIGN KEY (trust_key)              REFERENCES dim_trust (trust_key),
+    FOREIGN KEY (region_key)             REFERENCES dim_region (region_key),
+    FOREIGN KEY (treatment_function_key) REFERENCES dim_treatment_function (treatment_function_key)
+) COMMENT='New RTT clock starts in the month';
