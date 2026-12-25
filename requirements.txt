@@ -2,9 +2,11 @@ requests==2.31.0
 beautifulsoup4==4.12.3
 pandas==2.2.2
 numpy==1.26.4
-openpyxl==3.1.2
-xlrd==2.0.1
+python-calamine==0.2.3      # reads both .xls and .xlsx, much faster than xlrd or openpyxl
 mysql-connector-python==8.3.0
 python-dotenv==1.0.1
 matplotlib==3.9.2
-seaborn==0.13.2
+jinja2==3.1.4               # number formatting in the notebook tables
+notebook==7.2.2
+pytest==8.3.3
+openpyxl==3.1.2             # used only by the tests, to write small sample workbooks

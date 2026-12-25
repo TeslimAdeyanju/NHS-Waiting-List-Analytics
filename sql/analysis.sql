@@ -1,338 +1,199 @@
 -- ============================================================
 -- NHS Waiting List Analytics - Core Analytical Queries
--- Database: nhs_waiting_list_db
--- Purpose:  Answer the key question:
---           "Is the waiting list falling because patients are being
---            treated faster, or because fewer patients are being
---            referred in the first place?"
--- Author:   Teslim Uthman Adeyanju
--- Date:     April 2026
+-- Database: nhs_waiting_list_db (MySQL 8)
+-- Question: when the waiting list moves, is it because more patients are being
+--           treated, or because fewer are starting a pathway?
+--
+-- Two rules run through every query:
+--   1. The waiting list is a balance. Add it across providers, never across months;
+--      over a year, use an average or the closing figure.
+--   2. New clock starts and completed pathways are flows, so months can be added.
+-- Each fact is totalled to the reporting grain before joining, to avoid double counting.
 -- ============================================================
 
 USE nhs_waiting_list_db;
 
 
 -- ============================================================
--- QUERY 1: National waiting list trend (headline KPI)
--- Shows the total incomplete RTT pathway count month-by-month.
--- This is the "official" figure reported in the press.
+-- QUERY 1: National waiting list trend
+-- dim_date supplies a row for every month, so LAG still compares with the right
+-- month when one is missing. The change is then NULL rather than wrong.
 -- ============================================================
 
 SELECT
-    d.full_date                     AS reporting_month,
-    d.financial_year,
-    d.is_covid_period,
-    SUM(fi.patients_waiting)        AS total_on_waiting_list,
-
-    -- 12-month rolling average to smooth monthly volatility
-    ROUND(AVG(SUM(fi.patients_waiting)) OVER (
-        ORDER BY d.full_date
-        ROWS BETWEEN 11 PRECEDING AND CURRENT ROW
-    ), 0)                           AS rolling_12m_avg,
-
-    -- Month-on-month change
-    SUM(fi.patients_waiting) - LAG(SUM(fi.patients_waiting)) OVER (
-        ORDER BY d.full_date
-    )                               AS mom_change,
-
-    -- Year-on-year change
-    SUM(fi.patients_waiting) - LAG(SUM(fi.patients_waiting), 12) OVER (
-        ORDER BY d.full_date
-    )                               AS yoy_change
-
-FROM fact_rtt_incomplete fi
-JOIN dim_date d ON d.date_key = fi.date_key
-GROUP BY d.full_date, d.financial_year, d.is_covid_period
-ORDER BY d.full_date;
+    full_date AS reporting_month,
+    financial_year,
+    total_waiting,
+    total_waiting - LAG(total_waiting)     OVER (ORDER BY full_date) AS mom_change,
+    total_waiting - LAG(total_waiting, 12) OVER (ORDER BY full_date) AS yoy_change
+FROM v_national_monthly
+ORDER BY full_date;
 
 
 -- ============================================================
--- QUERY 2: THE CORE INSIGHT — Referrals vs Treatments vs List Size
--- If referrals drop faster than the list shrinks, demand is being
--- suppressed, not resolved. This is the "killer query."
+-- QUERY 2: What moved the list? The roll-forward by financial year
+-- opening + new clock starts - completed - unreported removals = closing
+-- New starts exceed completed treatments in every year, even when the list falls,
+-- because some people leave without a reported treatment. Comparing starts with
+-- treatments alone would therefore give the wrong direction.
 -- ============================================================
 
 SELECT
-    d.full_date                                                           AS reporting_month,
-    d.financial_year,
-    d.is_covid_period,
-
-    -- Demand side: new clock starts (referrals accepted into RTT)
-    COALESCE(SUM(fn.new_rtt_periods), 0)                                 AS new_referrals,
-
-    -- Supply side: patients exiting the list through treatment
-    COALESCE(SUM(fc.total_completed), 0)                                 AS total_treated,
-
-    -- List size snapshot
-    COALESCE(SUM(fi.patients_waiting), 0)                                AS total_waiting,
-
-    -- Net flow: positive = list growing, negative = list shrinking
-    COALESCE(SUM(fn.new_rtt_periods), 0)
-        - COALESCE(SUM(fc.total_completed), 0)                           AS net_flow,
-
-    -- Referral-to-treatment ratio: > 1 = more coming in than going out
-    ROUND(
-        COALESCE(SUM(fn.new_rtt_periods), 0)
-        / NULLIF(COALESCE(SUM(fc.total_completed), 0), 0)
-    , 3)                                                                  AS referral_to_treatment_ratio,
-
-    -- Pre-COVID baseline index (Jan 2020 = 100)
-    ROUND(
-        100.0 * SUM(fn.new_rtt_periods)
-        / NULLIF((
-            SELECT SUM(fn2.new_rtt_periods)
-            FROM fact_rtt_new_periods fn2
-            WHERE fn2.date_key = 202001    -- January 2020
-        ), 0)
-    , 1)                                                                  AS referral_index_vs_jan2020
-
-FROM dim_date d
-LEFT JOIN fact_rtt_new_periods  fn ON fn.date_key = d.date_key
-LEFT JOIN fact_rtt_completed    fc ON fc.date_key = d.date_key
-LEFT JOIN fact_rtt_incomplete   fi ON fi.date_key = d.date_key
-GROUP BY d.full_date, d.financial_year, d.is_covid_period
-ORDER BY d.full_date;
+    financial_year,
+    COUNT(*)                 AS months,
+    SUM(new_rtt_periods)     AS new_clock_starts,
+    SUM(total_completed)     AS completed_pathways,
+    SUM(unreported_removals) AS unreported_removals,
+    SUM(net_change)          AS change_in_list,
+    -- Should be zero: proves the roll-forward balances.
+    SUM(net_change - (new_rtt_periods - total_completed - unreported_removals)) AS balance_check
+FROM v_list_movement
+WHERE net_change IS NOT NULL            -- the first month has no opening balance
+GROUP BY financial_year
+ORDER BY financial_year;
 
 
 -- ============================================================
--- QUERY 3: Long waiter trend (52+ weeks) — political pressure metric
--- NHSE targets have focused on eliminating 52+ week waits.
--- Did they actually treat long waiters, or just remove them?
+-- QUERY 3: The two times the list fell, compared with the period before each
+-- Averages per month are used because the periods differ in length.
 -- ============================================================
 
-SELECT
-    d.full_date                                                          AS reporting_month,
-    d.financial_year,
-
-    SUM(CASE WHEN wb.is_long_waiter = 1 THEN fi.patients_waiting ELSE 0 END) AS waiting_52_plus_weeks,
-    SUM(CASE WHEN wb.is_breach      = 1 THEN fi.patients_waiting ELSE 0 END) AS waiting_over_18_weeks,
-    SUM(fi.patients_waiting)                                             AS total_waiting,
-
-    -- 52-week breach rate (% of all waiters who are long waiters)
-    ROUND(
-        100.0 * SUM(CASE WHEN wb.is_long_waiter = 1 THEN fi.patients_waiting ELSE 0 END)
-        / NULLIF(SUM(fi.patients_waiting), 0)
-    , 2)                                                                  AS long_waiter_pct,
-
-    -- 18-week breach rate
-    ROUND(
-        100.0 * SUM(CASE WHEN wb.is_breach = 1 THEN fi.patients_waiting ELSE 0 END)
-        / NULLIF(SUM(fi.patients_waiting), 0)
-    , 2)                                                                  AS breach_rate_pct,
-
-    -- MoM change in 52-week waiters
-    SUM(CASE WHEN wb.is_long_waiter = 1 THEN fi.patients_waiting ELSE 0 END)
-    - LAG(SUM(CASE WHEN wb.is_long_waiter = 1 THEN fi.patients_waiting ELSE 0 END)) OVER (
-        ORDER BY d.full_date
-    )                                                                     AS long_waiters_mom_change
-
-FROM fact_rtt_incomplete fi
-JOIN dim_date     d  ON d.date_key     = fi.date_key
-JOIN dim_wait_band wb ON wb.wait_band_key = fi.wait_band_key
-GROUP BY d.full_date, d.financial_year
-ORDER BY d.full_date;
-
-
--- ============================================================
--- QUERY 4: Specialty-level pressure (which areas are worst?)
--- Identifies specialties where demand consistently outstrips supply
--- ============================================================
-
-SELECT
-    d.financial_year,
-    tf.treatment_function_name,
-    tf.specialty_group,
-
-    SUM(fi.patients_waiting)                                             AS avg_monthly_waiting,
-    SUM(fn.new_rtt_periods)                                             AS total_new_referrals,
-    SUM(fc.total_completed)                                             AS total_treated,
-
-    -- Unmet demand gap: referrals not converted to treatments
-    SUM(fn.new_rtt_periods) - SUM(fc.total_completed)                  AS cumulative_demand_gap,
-
-    -- Throughput ratio: treatments as % of referrals
-    ROUND(
-        100.0 * SUM(fc.total_completed)
-        / NULLIF(SUM(fn.new_rtt_periods), 0)
-    , 1)                                                                  AS throughput_pct,
-
-    -- Average median wait
-    ROUND(AVG(fc.median_wait_weeks), 1)                                  AS avg_median_wait_weeks,
-
-    -- Long waiter concentration
-    ROUND(
-        100.0 * SUM(CASE WHEN wb.is_long_waiter = 1 THEN fi.patients_waiting ELSE 0 END)
-        / NULLIF(SUM(fi.patients_waiting), 0)
-    , 2)                                                                  AS long_waiter_pct
-
-FROM dim_treatment_function tf
-LEFT JOIN fact_rtt_incomplete fi   ON fi.treatment_function_key = tf.treatment_function_key
-LEFT JOIN fact_rtt_new_periods fn  ON fn.treatment_function_key = tf.treatment_function_key
-                                  AND fn.date_key = fi.date_key
-                                  AND fn.trust_key = fi.trust_key
-LEFT JOIN fact_rtt_completed   fc  ON fc.treatment_function_key = tf.treatment_function_key
-                                  AND fc.date_key = fi.date_key
-                                  AND fc.trust_key = fi.trust_key
-LEFT JOIN dim_wait_band        wb  ON wb.wait_band_key = fi.wait_band_key
-LEFT JOIN dim_date             d   ON d.date_key = fi.date_key
-
-GROUP BY d.financial_year, tf.treatment_function_name, tf.specialty_group
-HAVING avg_monthly_waiting > 0
-ORDER BY d.financial_year, cumulative_demand_gap DESC;
-
-
--- ============================================================
--- QUERY 5: Regional performance benchmarking
--- Identifies which NHS England regions are outliers in
--- referral suppression vs treatment delivery
--- ============================================================
-
-SELECT
-    d.full_date,
-    d.financial_year,
-    r.region_name,
-
-    SUM(fi.patients_waiting)                                            AS total_waiting,
-    SUM(fn.new_rtt_periods)                                             AS new_referrals,
-    SUM(fc.total_completed)                                             AS total_treated,
-
-    -- Regional referral index vs national average
-    ROUND(
-        SUM(fn.new_rtt_periods) /
-        NULLIF(AVG(SUM(fn.new_rtt_periods)) OVER (PARTITION BY d.full_date), 0)
-    , 2)                                                                  AS referral_index_vs_national,
-
-    -- Regional breach rate
-    ROUND(
-        100.0 * SUM(CASE WHEN wb.is_breach = 1 THEN fi.patients_waiting ELSE 0 END)
-        / NULLIF(SUM(fi.patients_waiting), 0)
-    , 2)                                                                  AS breach_rate_pct,
-
-    -- Long waiter % for region
-    ROUND(
-        100.0 * SUM(CASE WHEN wb.is_long_waiter = 1 THEN fi.patients_waiting ELSE 0 END)
-        / NULLIF(SUM(fi.patients_waiting), 0)
-    , 2)                                                                  AS long_waiter_pct
-
-FROM fact_rtt_incomplete fi
-JOIN dim_date    d  ON d.date_key    = fi.date_key
-JOIN dim_trust   t  ON t.trust_key   = fi.trust_key
-JOIN dim_region  r  ON r.region_key  = t.region_key
-JOIN dim_wait_band wb ON wb.wait_band_key = fi.wait_band_key
-
-LEFT JOIN fact_rtt_new_periods fn
-       ON fn.date_key = fi.date_key AND fn.trust_key = fi.trust_key
-      AND fn.treatment_function_key = fi.treatment_function_key
-
-LEFT JOIN fact_rtt_completed fc
-       ON fc.date_key = fi.date_key AND fc.trust_key = fi.trust_key
-      AND fc.treatment_function_key = fi.treatment_function_key
-
-GROUP BY d.full_date, d.financial_year, r.region_name
-ORDER BY d.full_date, r.region_name;
-
-
--- ============================================================
--- QUERY 6: Trust-level performance scorecard
--- A league table of trusts: ranked by breach rate, referral
--- suppression signal, and throughput efficiency
--- ============================================================
-
-SELECT
-    t.trust_code,
-    t.trust_name,
-    r.region_name,
-    d.financial_year,
-
-    SUM(fi.patients_waiting)                                            AS avg_waiting,
-    ROUND(AVG(fc.median_wait_weeks), 1)                                 AS avg_median_wait_wks,
-
-    -- Breach rate
-    ROUND(
-        100.0 * SUM(CASE WHEN wb.is_breach = 1 THEN fi.patients_waiting ELSE 0 END)
-        / NULLIF(SUM(fi.patients_waiting), 0)
-    , 1)                                                                  AS breach_rate_pct,
-
-    -- Throughput rate
-    ROUND(
-        100.0 * SUM(fc.total_completed)
-        / NULLIF(SUM(fn.new_rtt_periods), 0)
-    , 1)                                                                  AS throughput_pct,
-
-    -- Referral suppression signal:
-    -- large negative = trust completing far more than new referrals →
-    -- possible referral gatekeeping or working down backlog
-    SUM(fn.new_rtt_periods) - SUM(fc.total_completed)                  AS referral_vs_treatment_gap,
-
-    -- Rank by breach rate within region/year
-    RANK() OVER (
-        PARTITION BY r.region_name, d.financial_year
-        ORDER BY
-            100.0 * SUM(CASE WHEN wb.is_breach = 1 THEN fi.patients_waiting ELSE 0 END)
-            / NULLIF(SUM(fi.patients_waiting), 0) DESC
-    )                                                                     AS breach_rank_in_region
-
-FROM fact_rtt_incomplete fi
-JOIN dim_trust   t  ON t.trust_key   = fi.trust_key
-JOIN dim_region  r  ON r.region_key  = t.region_key
-JOIN dim_date    d  ON d.date_key    = fi.date_key
-JOIN dim_wait_band wb ON wb.wait_band_key = fi.wait_band_key
-
-LEFT JOIN fact_rtt_new_periods fn
-       ON fn.date_key = fi.date_key AND fn.trust_key = fi.trust_key
-      AND fn.treatment_function_key = fi.treatment_function_key
-
-LEFT JOIN fact_rtt_completed fc
-       ON fc.date_key = fi.date_key AND fc.trust_key = fi.trust_key
-      AND fc.treatment_function_key = fi.treatment_function_key
-
-GROUP BY t.trust_code, t.trust_name, r.region_name, d.financial_year
-HAVING avg_waiting > 0
-ORDER BY d.financial_year, breach_rate_pct DESC;
-
-
--- ============================================================
--- QUERY 7: Pre/Post COVID recovery trajectory
--- Has each region recovered referral and treatment volumes
--- to pre-pandemic (2019/20) baseline?
--- ============================================================
-
-WITH baseline AS (
-    -- FY 2019/20 averages as the 100-point index
-    SELECT
-        t.region_key,
-        AVG(fn.new_rtt_periods)  AS baseline_referrals,
-        AVG(fc.total_completed)  AS baseline_treatments,
-        AVG(fi.patients_waiting) AS baseline_waiting
-    FROM fact_rtt_new_periods fn
-    JOIN dim_date d ON d.date_key = fn.date_key
-    JOIN dim_trust t ON t.trust_key = fn.trust_key
-    LEFT JOIN fact_rtt_completed fc
-           ON fc.date_key = fn.date_key AND fc.trust_key = fn.trust_key
-    LEFT JOIN fact_rtt_incomplete fi
-           ON fi.date_key = fn.date_key AND fi.trust_key = fn.trust_key
-    WHERE d.financial_year = '2019/20'
-    GROUP BY t.region_key
+WITH periods AS (
+    SELECT 1 AS sort_order, 'Before COVID'     AS period, DATE '2019-05-01' AS first_month, DATE '2020-02-01' AS last_month
+    UNION ALL SELECT 2, 'First COVID fall',  DATE '2020-03-01', DATE '2020-05-01'
+    UNION ALL SELECT 3, 'Rise to the peak',  DATE '2022-02-01', DATE '2023-08-01'
+    UNION ALL SELECT 4, 'Fall since the peak', DATE '2023-09-01', DATE '2025-03-01'
 )
 SELECT
-    d.full_date,
-    d.financial_year,
+    p.period,
+    COUNT(*)                          AS months,
+    SUM(m.net_change)                 AS change_in_list,
+    ROUND(AVG(m.new_rtt_periods))     AS avg_new_clock_starts,
+    ROUND(AVG(m.total_completed))     AS avg_completed,
+    ROUND(AVG(m.unreported_removals)) AS avg_unreported_removals
+FROM periods p
+JOIN v_list_movement m ON m.full_date BETWEEN p.first_month AND p.last_month
+GROUP BY p.sort_order, p.period
+ORDER BY p.sort_order;
+
+
+-- ============================================================
+-- QUERY 4: Long waits
+-- ============================================================
+
+SELECT
+    full_date AS reporting_month,
+    total_waiting,
+    waiting_over_18wks,
+    breach_rate_pct,
+    waiting_over_52wks,
+    ROUND(100 * waiting_over_52wks / total_waiting, 2) AS over_52wks_pct,
+    waiting_over_52wks - LAG(waiting_over_52wks) OVER (ORDER BY full_date) AS over_52wks_mom_change
+FROM v_national_monthly
+ORDER BY full_date;
+
+
+-- ============================================================
+-- QUERY 5: Specialty position at the latest month end
+-- The balance is taken at one date, like an aged debtors report.
+-- ============================================================
+
+SELECT
+    tf.treatment_function_name,
+    tf.specialty_group,
+    SUM(f.patients_waiting) AS total_waiting,
+    ROUND(100 * SUM(f.patients_waiting * wb.is_breach)      / SUM(f.patients_waiting), 1) AS breach_rate_pct,
+    ROUND(100 * SUM(f.patients_waiting * wb.is_long_waiter) / SUM(f.patients_waiting), 2) AS over_52wks_pct
+FROM fact_rtt_incomplete f
+JOIN dim_treatment_function tf ON tf.treatment_function_key = f.treatment_function_key
+JOIN dim_wait_band          wb ON wb.wait_band_key          = f.wait_band_key
+WHERE f.date_key = (SELECT MAX(date_key) FROM fact_rtt_incomplete)
+GROUP BY tf.treatment_function_name, tf.specialty_group
+ORDER BY total_waiting DESC;
+
+
+-- ============================================================
+-- QUERY 6: Regions by financial year
+-- Average month-end list, with rates weighted by patients. New starts are shown per
+-- month because some years have a missing file for another measure.
+-- ============================================================
+
+WITH waiting AS (
+    -- STRAIGHT_JOIN reads the fact table once instead of row by row through an index.
+    SELECT STRAIGHT_JOIN d.financial_year, f.region_key,
+           SUM(f.patients_waiting) / COUNT(DISTINCT f.date_key)                       AS avg_waiting,
+           100 * SUM(f.patients_waiting * wb.is_breach)      / SUM(f.patients_waiting) AS breach_rate,
+           100 * SUM(f.patients_waiting * wb.is_long_waiter) / SUM(f.patients_waiting) AS long_rate
+    FROM fact_rtt_incomplete f
+    JOIN dim_date      d  ON d.date_key       = f.date_key
+    JOIN dim_wait_band wb ON wb.wait_band_key = f.wait_band_key
+    GROUP BY d.financial_year, f.region_key
+),
+starts AS (
+    SELECT d.financial_year, f.region_key,
+           SUM(f.new_rtt_periods) / COUNT(DISTINCT f.date_key) AS avg_starts
+    FROM fact_rtt_new_periods f
+    JOIN dim_date d ON d.date_key = f.date_key
+    GROUP BY d.financial_year, f.region_key
+)
+SELECT
+    w.financial_year,
     r.region_name,
+    ROUND(w.avg_waiting)    AS avg_month_end_waiting,
+    ROUND(w.breach_rate, 1) AS breach_rate_pct,
+    ROUND(w.long_rate, 2)   AS over_52wks_pct,
+    ROUND(s.avg_starts)     AS avg_new_clock_starts
+FROM waiting w
+JOIN starts     s ON s.financial_year = w.financial_year AND s.region_key = w.region_key
+JOIN dim_region r ON r.region_key     = w.region_key
+ORDER BY w.financial_year, breach_rate_pct DESC;
 
-    -- Recovery index: 100 = pre-COVID level, < 100 = below baseline
-    ROUND(100.0 * SUM(fn.new_rtt_periods) / NULLIF(b.baseline_referrals, 0),  1) AS referral_recovery_index,
-    ROUND(100.0 * SUM(fc.total_completed) / NULLIF(b.baseline_treatments, 0), 1) AS treatment_recovery_index,
-    ROUND(100.0 * SUM(fi.patients_waiting) / NULLIF(b.baseline_waiting, 0),   1) AS waiting_list_index
 
-FROM dim_date d
-JOIN dim_trust t ON 1=1                   -- cross join to get all trusts
-JOIN dim_region r ON r.region_key = t.region_key
-JOIN baseline b ON b.region_key = t.region_key
+-- ============================================================
+-- QUERY 7: Provider league table at the latest month end
+-- Small lists give unstable percentages, so providers under 1,000 patients are left
+-- out. Rank 1 is the highest share waiting over 18 weeks in the region.
+-- ============================================================
 
-LEFT JOIN fact_rtt_new_periods  fn ON fn.date_key = d.date_key AND fn.trust_key = t.trust_key
-LEFT JOIN fact_rtt_completed    fc ON fc.date_key = d.date_key AND fc.trust_key = t.trust_key
-LEFT JOIN fact_rtt_incomplete   fi ON fi.date_key = d.date_key AND fi.trust_key = t.trust_key
+WITH latest AS (
+    SELECT f.trust_key, f.region_key,
+           SUM(f.patients_waiting)                AS total_waiting,
+           SUM(f.patients_waiting * wb.is_breach) AS over_18wks
+    FROM fact_rtt_incomplete f
+    JOIN dim_wait_band wb ON wb.wait_band_key = f.wait_band_key
+    WHERE f.date_key = (SELECT MAX(date_key) FROM fact_rtt_incomplete)
+    GROUP BY f.trust_key, f.region_key
+    HAVING SUM(f.patients_waiting) >= 1000
+)
+SELECT
+    r.region_name,
+    t.trust_code,
+    t.trust_name,
+    t.provider_type,
+    l.total_waiting,
+    ROUND(100 * l.over_18wks / l.total_waiting, 1) AS breach_rate_pct,
+    RANK() OVER (PARTITION BY l.region_key ORDER BY l.over_18wks / l.total_waiting DESC) AS rank_in_region
+FROM latest l
+JOIN dim_trust  t ON t.trust_key  = l.trust_key
+JOIN dim_region r ON r.region_key = l.region_key
+ORDER BY r.region_name, rank_in_region;
 
-WHERE d.full_date >= '2019-04-01'
-GROUP BY d.full_date, d.financial_year, r.region_name, b.baseline_referrals, b.baseline_treatments, b.baseline_waiting
-ORDER BY d.full_date, r.region_name;
+
+-- ============================================================
+-- QUERY 8: Recovery against 2019/20 (100 = the 2019/20 monthly average)
+-- The base year includes March 2020, when COVID had already cut activity.
+-- ============================================================
+
+WITH base AS (
+    SELECT AVG(new_rtt_periods) AS starts, AVG(total_completed) AS completed, AVG(total_waiting) AS waiting
+    FROM v_national_monthly
+    WHERE financial_year = '2019/20'
+)
+SELECT
+    m.full_date AS reporting_month,
+    ROUND(100 * m.new_rtt_periods / b.starts, 1)    AS new_starts_index,
+    ROUND(100 * m.total_completed / b.completed, 1) AS completed_index,
+    ROUND(100 * m.total_waiting   / b.waiting, 1)   AS waiting_list_index
+FROM v_national_monthly m
+CROSS JOIN base b
+ORDER BY m.full_date;

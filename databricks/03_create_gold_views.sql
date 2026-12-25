@@ -1,125 +1,119 @@
 -- ============================================================
--- NHS Waiting List Analytics — Databricks Gold Views
--- Database:  nhs_waiting_list
--- Purpose:   Analytical mart views used by Power BI and DbVisualizer.
---            Mirrors the MySQL v_monthly_summary and v_national_monthly
---            views but works directly against the flat Delta tables.
--- Run in:    Databricks SQL Editor (after 02_create_delta_tables.sql)
--- Author:    Teslim Uthman Adeyanju
--- Date:      April 2026
+-- NHS Waiting List Analytics - Databricks Gold Views
+-- The same views as sql/etl.sql in MySQL, built on the flat Delta tables.
+-- Run after 02_create_delta_tables.sql
 -- ============================================================
 
-USE nhs_waiting_list;
-
+USE CATALOG nhs_analysis;
+USE SCHEMA nhs_waiting_list;
 
 -- ============================================================
--- VIEW 1: v_monthly_summary
--- Trust / specialty / month grain.
--- Joins all three fact tables on period_date + org code + tf code.
--- Used for trust-level analysis, regional benchmarking, and
--- specialty-level comparisons in Power BI.
+-- v_monthly_summary: one row per month, provider and specialty
+-- Completed pathways have two rows per provider and specialty (admitted and
+-- non-admitted). Joining them to the waiting list would count every waiting patient
+-- twice, so the facts are stacked with UNION ALL and then summed.
+-- NULL means there is no figure for that month, which is different from nil.
 -- ============================================================
 
-CREATE OR REPLACE VIEW nhs_waiting_list.v_monthly_summary AS
+CREATE OR REPLACE VIEW v_monthly_summary AS
 SELECT
-    i.period_date,
-    i.region_code,
-    i.provider_org_code,
-    i.provider_org_name,
-    i.treatment_function_code,
-    i.treatment_function_name,
-
-    -- Waiting list snapshot
-    COALESCE(SUM(i.total_waiting), 0)                                        AS total_waiting,
-
-    -- Patients breaching the 18-week standard (bands 19 weeks and above)
-    COALESCE(SUM(
-        i.band_19_23_wks + i.band_24_28_wks + i.band_29_33_wks +
-        i.band_34_38_wks + i.band_39_43_wks + i.band_44_48_wks +
-        i.band_49_52_wks + i.band_52_plus
-    ), 0)                                                                     AS waiting_over_18wks,
-
-    -- Long waiters: patients waiting 52+ weeks (key NHSE political metric)
-    COALESCE(SUM(i.band_52_plus), 0)                                         AS waiting_over_52wks,
-
-    AVG(i.median_wait_weeks)                                                 AS avg_median_wait_weeks,
-    AVG(i.percentile_92_wait_weeks)                                          AS avg_p92_wait_weeks,
-
-    -- Treatments (admitted vs non-admitted from fact_rtt_completed)
-    COALESCE(SUM(CASE WHEN c.pathway_type = 'Admitted'     THEN c.total_completed ELSE 0 END), 0) AS completed_admitted,
-    COALESCE(SUM(CASE WHEN c.pathway_type = 'Non-Admitted' THEN c.total_completed ELSE 0 END), 0) AS completed_non_admitted,
-    COALESCE(SUM(c.total_completed), 0)                                      AS total_completed,
-
-    -- Referral demand (new RTT clock starts)
-    COALESCE(SUM(n.new_rtt_periods), 0)                                      AS new_rtt_periods
-
-FROM nhs_waiting_list.fact_rtt_incomplete i
-
-LEFT JOIN nhs_waiting_list.fact_rtt_completed c
-       ON c.period_date             = i.period_date
-      AND c.provider_org_code       = i.provider_org_code
-      AND c.treatment_function_code = i.treatment_function_code
-
-LEFT JOIN nhs_waiting_list.fact_rtt_new_periods n
-       ON n.period_date             = i.period_date
-      AND n.provider_org_code       = i.provider_org_code
-      AND n.treatment_function_code = i.treatment_function_code
-
+    m.period_date, d.financial_year,
+    r.region_name,
+    m.provider_org_code, t.trust_name, t.provider_type,
+    tf.treatment_function_name, tf.specialty_group,
+    SUM(m.total_waiting)          AS total_waiting,
+    SUM(m.waiting_over_18wks)     AS waiting_over_18wks,
+    SUM(m.waiting_over_52wks)     AS waiting_over_52wks,
+    SUM(m.completed_admitted)     AS completed_admitted,
+    SUM(m.completed_non_admitted) AS completed_non_admitted,
+    SUM(m.new_rtt_periods)        AS new_rtt_periods
+FROM (
+    SELECT period_date, region_code, provider_org_code, treatment_function_code,
+           total_waiting,
+           total_waiting - band_0_5_wks - band_6_10_wks - band_11_15_wks - band_16_18_wks AS waiting_over_18wks,
+           band_52_plus               AS waiting_over_52wks,
+           CAST(NULL AS BIGINT)       AS completed_admitted,
+           CAST(NULL AS BIGINT)       AS completed_non_admitted,
+           CAST(NULL AS BIGINT)       AS new_rtt_periods
+    FROM fact_rtt_incomplete
+    UNION ALL
+    SELECT period_date, region_code, provider_org_code, treatment_function_code, NULL, NULL, NULL,
+           CASE WHEN pathway_type = 'Admitted'     THEN total_completed END,
+           CASE WHEN pathway_type = 'Non-Admitted' THEN total_completed END,
+           NULL
+    FROM fact_rtt_completed
+    UNION ALL
+    SELECT period_date, region_code, provider_org_code, treatment_function_code, NULL, NULL, NULL, NULL, NULL,
+           new_rtt_periods
+    FROM fact_rtt_new_periods
+) m
+JOIN dim_date               d  ON d.full_date                = m.period_date
+JOIN dim_region             r  ON r.region_code              = m.region_code
+JOIN dim_trust              t  ON t.trust_code               = m.provider_org_code
+JOIN dim_treatment_function tf ON tf.treatment_function_code = m.treatment_function_code
 GROUP BY
-    i.period_date,
-    i.region_code,
-    i.provider_org_code,
-    i.provider_org_name,
-    i.treatment_function_code,
-    i.treatment_function_name;
+    m.period_date, d.financial_year, r.region_name, m.provider_org_code, t.trust_name,
+    t.provider_type, tf.treatment_function_name, tf.specialty_group;
 
 
 -- ============================================================
--- VIEW 2: v_national_monthly
--- England-level aggregate — one row per month.
--- Used for headline trend charts and the referral suppression
--- analysis (the core analytical question in this project).
---
--- Key derived columns:
---   net_list_change              — positive = list growing
---   treatment_per_referral_ratio — < 1.0 means more people
---                                  referred than treated;
---                                  falling ratio + shrinking list
---                                  signals referral suppression
+-- v_national_monthly: one row per month for England
+-- dim_date gives every month a row, so LAG compares with the right month.
 -- ============================================================
 
-CREATE OR REPLACE VIEW nhs_waiting_list.v_national_monthly AS
+CREATE OR REPLACE VIEW v_national_monthly AS
 SELECT
-    period_date,
-
-    SUM(total_waiting)                                                        AS total_waiting,
-    SUM(waiting_over_18wks)                                                   AS waiting_over_18wks,
-    SUM(waiting_over_52wks)                                                   AS waiting_over_52wks,
-    SUM(total_completed)                                                      AS total_completed,
-    SUM(new_rtt_periods)                                                      AS new_rtt_periods,
-
-    -- Net flow: referrals in minus treatments out
-    SUM(new_rtt_periods) - SUM(total_completed)                               AS net_list_change,
-
-    -- Referral efficiency: treatments per new referral
-    ROUND(
-        SUM(total_completed) / NULLIF(SUM(new_rtt_periods), 0),
-    3)                                                                        AS treatment_per_referral_ratio,
-
-    -- 18-week breach rate
-    ROUND(
-        100.0 * SUM(waiting_over_18wks) / NULLIF(SUM(total_waiting), 0),
-    2)                                                                        AS breach_rate_pct
-
-FROM nhs_waiting_list.v_monthly_summary
-GROUP BY period_date
-ORDER BY period_date;
+    d.full_date AS period_date,
+    d.financial_year,
+    SUM(s.total_waiting)                                                   AS total_waiting,
+    SUM(s.waiting_over_18wks)                                              AS waiting_over_18wks,
+    SUM(s.waiting_over_52wks)                                              AS waiting_over_52wks,
+    ROUND(100.0 * SUM(s.waiting_over_18wks) / SUM(s.total_waiting), 1)     AS breach_rate_pct,
+    SUM(s.completed_admitted)                                              AS completed_admitted,
+    SUM(s.completed_non_admitted)                                          AS completed_non_admitted,
+    -- NULL when either pathway type is missing, so a part-month is not shown as a fall.
+    SUM(s.completed_admitted) + SUM(s.completed_non_admitted)              AS total_completed,
+    SUM(s.new_rtt_periods)                                                 AS new_rtt_periods
+FROM dim_date d
+LEFT JOIN v_monthly_summary s ON s.period_date = d.full_date
+GROUP BY d.full_date, d.financial_year;
 
 
 -- ============================================================
--- Verify
+-- v_list_movement: the waiting list as a roll-forward, from the published totals
+--     opening + new clock starts - completed - unreported removals = closing
+-- Unreported removals are NHS England's balancing figure: people who left the list
+-- without a reported treatment.
 -- ============================================================
 
-SELECT * FROM nhs_waiting_list.v_national_monthly
-ORDER BY period_date
-LIMIT 20;
+CREATE OR REPLACE VIEW v_list_movement AS
+SELECT
+    p.period_date, d.financial_year,
+    LAG(p.total_waiting) OVER (ORDER BY p.period_date)                   AS opening_waiting,
+    p.new_rtt_periods,
+    p.completed_admitted + p.completed_non_admitted                      AS total_completed,
+    p.unreported_removals,
+    p.total_waiting                                                      AS closing_waiting,
+    p.total_waiting - LAG(p.total_waiting) OVER (ORDER BY p.period_date) AS net_change
+FROM ref_published_totals p
+JOIN dim_date d ON d.full_date = p.period_date;
+
+
+-- ============================================================
+-- v_control_published: loaded less published. Every figure should be zero, or NULL
+-- where the provider file for the month is not held.
+-- ============================================================
+
+CREATE OR REPLACE VIEW v_control_published AS
+SELECT
+    n.period_date,
+    n.total_waiting          - p.total_waiting          AS diff_total_waiting,
+    n.waiting_over_18wks     - p.waiting_over_18_wks    AS diff_over_18wks,
+    n.waiting_over_52wks     - p.waiting_over_52_wks    AS diff_over_52wks,
+    n.completed_admitted     - p.completed_admitted     AS diff_admitted,
+    n.completed_non_admitted - p.completed_non_admitted AS diff_non_admitted,
+    n.new_rtt_periods        - p.new_rtt_periods        AS diff_new_periods
+FROM v_national_monthly n
+JOIN ref_published_totals p ON p.period_date = n.period_date;
+
+SELECT * FROM v_control_published ORDER BY period_date;

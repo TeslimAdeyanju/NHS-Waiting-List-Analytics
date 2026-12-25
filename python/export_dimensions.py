@@ -1,167 +1,139 @@
 """
-NHS Waiting List Analytics — Dimension CSV Exporter
-====================================================
-Generates all five dimension CSVs for Databricks upload.
+NHS Waiting List Analytics - Dimension and Load File Exporter
+=============================================================
+Builds the five dimension tables and puts every load file in one folder,
+data/databricks_data. MySQL and Databricks both load from that folder, so the two
+models share the same keys and cannot drift apart.
 
-dim_date                — Jan 2015 → Dec 2025 (one row per month)
-dim_region              — 7 NHS England regions (from schema.sql seed)
-dim_wait_band           — 12 RTT wait bands (from schema.sql seed)
-dim_trust               — unique trusts extracted from processed CSVs
-dim_treatment_function  — unique specialties extracted from processed CSVs
+dim_date                Every month of each financial year the data covers
+dim_region              The seven NHS England regions
+dim_wait_band           The 12 waiting time bands
+dim_trust               Every provider, with its latest name and region
+dim_treatment_function  Every specialty, with its latest name
 
-Output: data/databricks_upload/dim_*.csv
-
-Usage:
+Usage (after python/data_processing.py):
     python python/export_dimensions.py
 """
 
+import shutil
 from pathlib import Path
+
 import pandas as pd
 
-ROOT_DIR    = Path(__file__).parent.parent
-PROCESSED   = ROOT_DIR / "data" / "processed"
-OUT_DIR     = ROOT_DIR / "data" / "databricks_upload"
-OUT_DIR.mkdir(parents=True, exist_ok=True)
+ROOT_DIR = Path(__file__).resolve().parent.parent
+PROCESSED = ROOT_DIR / "data" / "processed"
+REFERENCE = ROOT_DIR / "data" / "reference"
+OUT_DIR = ROOT_DIR / "data" / "databricks_data"
+
+FACTS = {
+    "incomplete": "fact_rtt_incomplete.csv",
+    "completed_admitted": "fact_rtt_completed_admitted.csv",
+    "completed_non_admitted": "fact_rtt_completed_non_admitted.csv",
+    "new_periods": "fact_rtt_new_periods.csv",
+}
+
+# Checked against the providers in each region: Barts Health sits under Y56 (London),
+# Royal Devon under Y58 (South West) and Manchester University under Y62 (North West).
+REGIONS = [
+    (1, "Y56", "London"),
+    (2, "Y58", "South West"),
+    (3, "Y59", "South East"),
+    (4, "Y60", "Midlands"),
+    (5, "Y61", "East of England"),
+    (6, "Y62", "North West"),
+    (7, "Y63", "North East and Yorkshire"),
+]
+
+# The numbers count weeks of waiting, so week 18 is "over 17 and up to 18 weeks".
+# Anything from week 19 is outside the 18-week standard. Week 53 onwards is over a year.
+WAIT_BANDS = [
+    (1, "0-5 weeks", 1, 5), (2, "6-10 weeks", 6, 10), (3, "11-15 weeks", 11, 15),
+    (4, "16-18 weeks", 16, 18), (5, "19-23 weeks", 19, 23), (6, "24-28 weeks", 24, 28),
+    (7, "29-33 weeks", 29, 33), (8, "34-38 weeks", 34, 38), (9, "39-43 weeks", 39, 43),
+    (10, "44-48 weeks", 44, 48), (11, "49-52 weeks", 49, 52), (12, "52+ weeks", 53, None),
+]
+
+# My own grouping for reporting. NHS England does not publish one for these codes.
+SURGICAL = {"C_100", "C_101", "C_110", "C_120", "C_130", "C_140", "C_150", "C_160", "C_170", "C_502", "X05"}
+OTHER_GROUPS = {"X01": "Other", "X06": "Other", "X03": "Mental Health", "X04": "Paediatric"}
 
 
-# ── dim_date ─────────────────────────────────────────────────────────────────
-
-def make_dim_date(start: str = "2015-01-01", end: str = "2025-12-01") -> pd.DataFrame:
-    dates = pd.date_range(start, end, freq="MS")          # month-start frequency
-    df = pd.DataFrame({"full_date": dates})
-    df["date_key"]         = df["full_date"].dt.strftime("%Y%m").astype(int)
-    df["year"]             = df["full_date"].dt.year
-    df["quarter"]          = df["full_date"].dt.quarter
-    df["month"]            = df["full_date"].dt.month
-    df["month_name"]       = df["full_date"].dt.strftime("%B")
-    df["financial_year"]   = df["full_date"].apply(
-        lambda d: f"{d.year}/{str(d.year + 1)[-2:]}" if d.month >= 4
-                  else f"{d.year - 1}/{str(d.year)[-2:]}"
-    )
-    df["financial_quarter"] = df["full_date"].apply(_fin_quarter)
-    df["is_covid_period"]  = (
-        (df["full_date"] >= "2020-03-01") & (df["full_date"] <= "2022-03-01")
-    ).astype(int)
-    return df[["date_key", "full_date", "year", "quarter", "month",
-               "month_name", "financial_year", "financial_quarter", "is_covid_period"]]
+def financial_year_start(d: pd.Timestamp) -> int:
+    """The NHS year runs from April to March."""
+    return d.year if d.month >= 4 else d.year - 1
 
 
-def _fin_quarter(d: pd.Timestamp) -> str:
-    fy_start = d.year if d.month >= 4 else d.year - 1
-    fy_short = f"{str(fy_start)[-2:]}{str(fy_start + 1)[-2:]}"
-    q = {4: "Q1", 5: "Q1", 6: "Q1",
-         7: "Q2", 8: "Q2", 9: "Q2",
-         10: "Q3", 11: "Q3", 12: "Q3",
-         1: "Q4", 2: "Q4", 3: "Q4"}[d.month]
-    return f"{q} {fy_short}"
+def make_dim_date(first: str, last: str) -> pd.DataFrame:
+    """Whole financial years, so year-to-date measures have every month to work with."""
+    start = pd.Timestamp(financial_year_start(pd.Timestamp(first)), 4, 1)
+    end = pd.Timestamp(financial_year_start(pd.Timestamp(last)) + 1, 3, 1)
+    df = pd.DataFrame({"full_date": pd.date_range(start, end, freq="MS")})
+    d = df["full_date"].dt
+    fy = df["full_date"].map(financial_year_start)
+    df["date_key"] = d.strftime("%Y%m").astype(int)
+    df["year"], df["quarter"], df["month"] = d.year, d.quarter, d.month
+    df["month_name"] = d.month_name()
+    df["financial_year"] = [f"{y}/{(y + 1) % 100:02d}" for y in fy]
+    df["financial_quarter"] = [f"Q{(m - 4) % 12 // 3 + 1} {y % 100:02d}{(y + 1) % 100:02d}"
+                               for m, y in zip(df["month"], fy)]
+    df["is_covid_period"] = df["full_date"].between("2020-03-01", "2022-03-01").astype(int)
+    return df[["date_key", "full_date", "year", "quarter", "month", "month_name",
+               "financial_year", "financial_quarter", "is_covid_period"]]
 
-
-# ── dim_region ────────────────────────────────────────────────────────────────
 
 def make_dim_region() -> pd.DataFrame:
-    rows = [
-        (1, "Y56", "North East and Yorkshire", "NHSE-NEY"),
-        (2, "Y58", "North West",               "NHSE-NW"),
-        (3, "Y59", "Midlands",                 "NHSE-MID"),
-        (4, "Y60", "East of England",          "NHSE-EOE"),
-        (5, "Y61", "London",                   "NHSE-LON"),
-        (6, "Y62", "South East",               "NHSE-SE"),
-        (7, "Y63", "South West",               "NHSE-SW"),
-    ]
-    return pd.DataFrame(rows, columns=["region_key", "region_code", "region_name", "nhs_region_abbrev"])
+    return pd.DataFrame(REGIONS, columns=["region_key", "region_code", "region_name"])
 
-
-# ── dim_wait_band ─────────────────────────────────────────────────────────────
 
 def make_dim_wait_band() -> pd.DataFrame:
-    rows = [
-        (1,  "0-5 weeks",    0,   5,  0, 0),
-        (2,  "6-10 weeks",   6,  10,  0, 0),
-        (3,  "11-15 weeks", 11,  15,  0, 0),
-        (4,  "16-18 weeks", 16,  18,  0, 0),
-        (5,  "19-23 weeks", 19,  23,  1, 0),
-        (6,  "24-28 weeks", 24,  28,  1, 0),
-        (7,  "29-33 weeks", 29,  33,  1, 0),
-        (8,  "34-38 weeks", 34,  38,  1, 0),
-        (9,  "39-43 weeks", 39,  43,  1, 0),
-        (10, "44-48 weeks", 44,  48,  1, 0),
-        (11, "49-52 weeks", 49,  52,  1, 0),
-        (12, "52+ weeks",   52, None, 1, 1),
-    ]
-    return pd.DataFrame(rows, columns=[
-        "wait_band_key", "band_label", "lower_weeks",
-        "upper_weeks", "is_breach", "is_long_waiter"
-    ])
+    df = pd.DataFrame(WAIT_BANDS, columns=["wait_band_key", "band_label", "lower_weeks", "upper_weeks"])
+    df["upper_weeks"] = df["upper_weeks"].astype("Int64")      # keeps 5, not 5.0, beside a blank
+    df["is_breach"] = (df["lower_weeks"] > 18).astype(int)
+    df["is_long_waiter"] = (df["lower_weeks"] > 52).astype(int)
+    return df
 
 
-# ── dim_trust ─────────────────────────────────────────────────────────────────
-
-def make_dim_trust() -> pd.DataFrame:
-    frames = []
-    for csv in PROCESSED.rglob("combined.csv"):
-        df = pd.read_csv(csv, usecols=["provider_org_code", "provider_org_name"],
-                         dtype=str, low_memory=False)
-        frames.append(df)
-
-    combined = pd.concat(frames, ignore_index=True)
-    trusts = (
-        combined
-        .dropna(subset=["provider_org_code"])
-        .drop_duplicates("provider_org_code")
-        .sort_values("provider_org_code")
-        .reset_index(drop=True)
-    )
-    trusts["trust_key"]   = trusts.index + 1
-    trusts["region_key"]  = 1          # placeholder — ODS mapping not available in source data
-    trusts["is_active"]   = 1
-    trusts = trusts.rename(columns={
-        "provider_org_code": "trust_code",
-        "provider_org_name": "trust_name",
-    })
-    return trusts[["trust_key", "trust_code", "trust_name", "region_key", "is_active"]]
+def make_dim_trust(providers: pd.DataFrame, regions: pd.DataFrame) -> pd.DataFrame:
+    """One row per provider. The region is the latest one; facts keep the region of the month."""
+    df = providers.merge(regions[["region_code", "region_key"]], on="region_code", how="left")
+    if df["region_key"].isna().any():
+        # Never default to a region: a wrong region is worse than a stopped run.
+        raise ValueError(f"unknown region codes: {sorted(df.loc[df.region_key.isna(), 'region_code'].unique())}")
+    df = df.sort_values("provider_org_code").reset_index(drop=True)
+    df["trust_key"] = df.index + 1
+    df["region_key"] = df["region_key"].astype(int)
+    df["is_active"] = df["last_reported"].eq(df["last_reported"].max()).astype(int)
+    return df.rename(columns={"provider_org_code": "trust_code", "provider_org_name": "trust_name"})[
+        ["trust_key", "trust_code", "trust_name", "provider_type", "region_key", "is_active"]]
 
 
-# ── dim_treatment_function ────────────────────────────────────────────────────
-
-def make_dim_treatment_function() -> pd.DataFrame:
-    frames = []
-    for csv in PROCESSED.rglob("combined.csv"):
-        df = pd.read_csv(
-            csv,
-            usecols=["treatment_function_code", "treatment_function_name"],
-            dtype=str, low_memory=False,
-        )
-        frames.append(df)
-
-    combined = pd.concat(frames, ignore_index=True)
-    tfs = (
-        combined
-        .dropna(subset=["treatment_function_code"])
-        .drop_duplicates("treatment_function_code")
-        .sort_values("treatment_function_code")
-        .reset_index(drop=True)
-    )
-    tfs["treatment_function_key"] = tfs.index + 1
-    return tfs[["treatment_function_key", "treatment_function_code", "treatment_function_name"]]
+def make_dim_treatment_function(names: pd.DataFrame) -> pd.DataFrame:
+    df = names.sort_values("treatment_function_code").reset_index(drop=True)
+    df.insert(0, "treatment_function_key", df.index + 1)
+    df["specialty_group"] = [OTHER_GROUPS.get(c, "Surgical" if c in SURGICAL else "Medical")
+                             for c in df["treatment_function_code"]]
+    return df
 
 
-# ── main ──────────────────────────────────────────────────────────────────────
-
-def main():
+def main() -> None:
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    months = pd.read_csv(PROCESSED / "new_periods" / "combined.csv", usecols=["period_date"])["period_date"]
+    regions = make_dim_region()
     dims = {
-        "dim_date":                 make_dim_date(),
-        "dim_region":               make_dim_region(),
-        "dim_wait_band":            make_dim_wait_band(),
-        "dim_trust":                make_dim_trust(),
-        "dim_treatment_function":   make_dim_treatment_function(),
+        "dim_date": make_dim_date(months.min(), months.max()),
+        "dim_region": regions,
+        "dim_wait_band": make_dim_wait_band(),
+        "dim_trust": make_dim_trust(pd.read_csv(PROCESSED / "providers.csv"), regions),
+        "dim_treatment_function": make_dim_treatment_function(
+            pd.read_csv(PROCESSED / "treatment_functions.csv")),
     }
-
     for name, df in dims.items():
-        path = OUT_DIR / f"{name}.csv"
-        df.to_csv(path, index=False)
-        print(f"  {name:<30}  {len(df):>6} rows  →  {path.name}")
-
-    print(f"\nAll dimension CSVs written to: {OUT_DIR}")
+        df.to_csv(OUT_DIR / f"{name}.csv", index=False)
+    for folder, name in FACTS.items():
+        shutil.copyfile(PROCESSED / folder / "combined.csv", OUT_DIR / name)
+    # The control totals travel with the data so either database can check itself.
+    shutil.copyfile(REFERENCE / "published_totals.csv", OUT_DIR / "ref_published_totals.csv")
+    print(f"{len(dims) + len(FACTS) + 1} files written to {OUT_DIR.relative_to(ROOT_DIR)}")
 
 
 if __name__ == "__main__":
